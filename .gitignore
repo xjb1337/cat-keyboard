@@ -1,0 +1,8 @@
+.codegraph/
+.vs/
+*.user
+*.suo
+bin/
+obj/
+Thumbs.db
+.DS_Store
