@@ -169,32 +169,29 @@ enum UpdateService {
                     return
                 }
 
-                let pid = ProcessInfo.processInfo.processIdentifier
-                let scriptURL = stageDir.appendingPathComponent("apply_update.sh")
-                let escSrc = newApp.path.replacingOccurrences(of: "'", with: "'\\''")
-                let escDst = currentAppURL.path.replacingOccurrences(of: "'", with: "'\\''")
-                let escStage = stageDir.path.replacingOccurrences(of: "'", with: "'\\''")
+                guard let helper = Bundle.main.url(forResource: "apply-update", withExtension: "sh"),
+                      let candidate = Bundle(url: newApp),
+                      candidate.bundleIdentifier == AppInfo.bundleIdentifier,
+                      let executable = candidate.executableURL, fm.isExecutableFile(atPath: executable.path) else {
+                    DispatchQueue.main.async { onFinished(false, "更新组件或应用包不完整") }
+                    return
+                }
 
-                let script = """
-                #!/bin/sh
-                PID=\(pid)
-                for i in $(seq 1 60); do
-                    kill -0 "$PID" 2>/dev/null || break
-                    sleep 0.15
-                done
-                sleep 0.2
-                rm -rf '\(escDst)'
-                mv '\(escSrc)' '\(escDst)'
-                open -n '\(escDst)'
-                rm -rf '\(escStage)'
-                """
-                try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
+                // Prepare the replacement on the installation volume before asking the app to quit.
+                let work = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: currentAppURL, create: true)
                 let runner = Process()
                 runner.executableURL = URL(fileURLWithPath: "/bin/sh")
-                runner.arguments = [scriptURL.path]
-                try runner.run()
+                runner.arguments = [helper.path, String(ProcessInfo.processInfo.processIdentifier),
+                                    currentAppURL.path, work.path]
+                do {
+                    try fm.copyItem(at: newApp, to: work.appendingPathComponent("new.app"))
+                    try runner.run()
+                } catch {
+                    try? fm.removeItem(at: work)
+                    throw error
+                }
+                try? fm.removeItem(at: stageDir)
 
                 DispatchQueue.main.async {
                     onStatus("正在重启完成更新...")

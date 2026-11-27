@@ -383,7 +383,8 @@ namespace CatKeyboard.Services
                 ps.AppendLine("}");
                 ps.AppendLine("Remove-Item -LiteralPath '" + escScript + "' -Force -ErrorAction SilentlyContinue");
 
-                File.WriteAllText(scriptPath, ps.ToString(), new UTF8Encoding(false));
+                // Windows PowerShell 5.1 needs the BOM to read non-ASCII paths as UTF-8.
+                File.WriteAllText(scriptPath, ps.ToString(), new UTF8Encoding(true));
 
                 ProcessStartInfo psi = new ProcessStartInfo
                 {

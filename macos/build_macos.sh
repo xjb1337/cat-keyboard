@@ -103,6 +103,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BUILD_DIR/CatKeyboard" "$APP_BUNDLE/Contents/MacOS/CatKeyboard"
 chmod +x "$APP_BUNDLE/Contents/MacOS/CatKeyboard"
 cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+cp "$ROOT_DIR/Resources/apply-update.sh" "$APP_BUNDLE/Contents/Resources/apply-update.sh"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
