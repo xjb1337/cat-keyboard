@@ -10,7 +10,8 @@ namespace CatKeyboard.Visuals
         Shift = 2,
         Privacy = 3,
         Interact = 4,
-        MaskedInput = 5
+        MaskedInput = 5,
+        Reminder = 6
     }
 
     public sealed class BubbleItem
@@ -54,7 +55,6 @@ namespace CatKeyboard.Visuals
         {
             if (string.IsNullOrEmpty(text)) return;
 
-            // Coalesce rapid repeats on the newest bubble
             if (allowCoalesce && _items.Count > 0)
             {
                 BubbleItem latest = _items[_items.Count - 1];
@@ -67,12 +67,15 @@ namespace CatKeyboard.Visuals
                 }
             }
 
-            double lifetime = (kind == BubbleKind.Shift) ? 2.4 : (kind == BubbleKind.Interact ? 1.85 : 1.45);
-            double offsetX = (kind == BubbleKind.Shift)
+            double lifetime = 1.45;
+            if (kind == BubbleKind.Shift) lifetime = 2.4;
+            else if (kind == BubbleKind.Interact) lifetime = 1.85;
+            else if (kind == BubbleKind.Reminder) lifetime = 5.6;
+
+            double offsetX = (kind == BubbleKind.Shift || kind == BubbleKind.Reminder)
                 ? 0.0
                 : StaggerOffsets[_staggerIndex++ % StaggerOffsets.Length];
 
-            // Push existing bubbles upward cleanly so they stack without overlapping
             for (int i = 0; i < _items.Count; i++)
             {
                 _items[i].TargetY -= 36.0;
@@ -120,8 +123,8 @@ namespace CatKeyboard.Visuals
                     b.PopTimer = Math.Max(0.0, b.PopTimer - dt);
                 }
 
-                // Gentle upward drift + smooth vertical slot tracking
-                b.TargetY -= dt * 10.0;
+                double driftRate = (b.Kind == BubbleKind.Reminder) ? 2.8 : 10.0;
+                b.TargetY -= dt * driftRate;
                 double lerp = Math.Min(1.0, dt * 14.0);
                 b.CurrentY += (b.TargetY - b.CurrentY) * lerp;
 

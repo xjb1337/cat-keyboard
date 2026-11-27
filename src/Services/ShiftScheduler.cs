@@ -5,6 +5,24 @@ namespace CatKeyboard.Services
 {
     public static class ShiftScheduler
     {
+        public static bool IsDayWindow(AppSettings settings, DateTime now)
+        {
+            int curMin = now.Hour * 60 + now.Minute;
+            int dayMin = settings.DayStartHour * 60 + settings.DayStartMinute;
+            int nightMin = settings.NightStartHour * 60 + settings.NightStartMinute;
+
+            if (dayMin == nightMin)
+            {
+                return true;
+            }
+
+            if (dayMin < nightMin)
+            {
+                return (curMin >= dayMin && curMin < nightMin);
+            }
+            return (curMin >= dayMin || curMin < nightMin);
+        }
+
         public static CatVariant ResolveVariant(AppSettings settings, DateTime now)
         {
             if (settings.ShiftMode == ShiftMode.ForceWhite)
@@ -15,28 +33,12 @@ namespace CatKeyboard.Services
             {
                 return CatVariant.Black;
             }
-
-            int curMin = now.Hour * 60 + now.Minute;
-            int dayMin = settings.DayStartHour * 60 + settings.DayStartMinute;
-            int nightMin = settings.NightStartHour * 60 + settings.NightStartMinute;
-
-            if (dayMin == nightMin)
+            if (settings.ShiftMode == ShiftMode.Fixed)
             {
-                return CatVariant.White;
+                return settings.FixedCatVariant;
             }
 
-            bool isDay;
-            if (dayMin < nightMin)
-            {
-                isDay = (curMin >= dayMin && curMin < nightMin);
-            }
-            else
-            {
-                // Wrapped overnight daytime window
-                isDay = (curMin >= dayMin || curMin < nightMin);
-            }
-
-            return isDay ? CatVariant.White : CatVariant.Black;
+            return IsDayWindow(settings, now) ? settings.DayCatVariant : settings.NightCatVariant;
         }
     }
 }

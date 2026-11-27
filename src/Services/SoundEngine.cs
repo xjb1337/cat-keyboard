@@ -22,7 +22,8 @@ namespace CatKeyboard.Services
         HighFive = 11,
         BadgeChime = 12,
         ShiftDay = 13,
-        ShiftNight = 14
+        ShiftNight = 14,
+        RestChime = 15
     }
 
     public sealed class SoundEngine : IDisposable
@@ -89,11 +90,14 @@ namespace CatKeyboard.Services
 
         private readonly object _lock = new object();
         private readonly Dictionary<CatSoundEffect, float[]> _clips = new Dictionary<CatSoundEffect, float[]>();
+        private readonly float[][] _profileTapClips = new float[5][];
+        private readonly float[][] _profileSpaceClips = new float[5][];
         private readonly List<ActiveVoice> _voices = new List<ActiveVoice>(MaxVoices);
         private readonly Random _rng = new Random();
 
         private volatile bool _enabled;
         private volatile float _masterVolume = 0.55f;
+        private volatile int _soundProfileValue = 0;
         private volatile bool _running;
         private volatile bool _disposed;
 
@@ -136,9 +140,54 @@ namespace CatKeyboard.Services
             }
         }
 
+        public SoundProfileKind SoundProfile
+        {
+            get { return (SoundProfileKind)_soundProfileValue; }
+            set
+            {
+                int idx = (int)value;
+                if (idx < 0 || idx >= _profileTapClips.Length) idx = 0;
+                _soundProfileValue = idx;
+            }
+        }
+
+        public void PlayKey(bool isSpace)
+        {
+            PlayKeyForProfile(SoundProfile, isSpace);
+        }
+
+        public void PlayKeyForProfile(SoundProfileKind profile, bool isSpace)
+        {
+            if (!_enabled || _disposed || _masterVolume <= 0.01f) return;
+
+            int idx = (int)profile;
+            if (idx < 0 || idx >= _profileTapClips.Length) idx = 0;
+            float[] clip = isSpace ? _profileSpaceClips[idx] : _profileTapClips[idx];
+            if (clip == null) return;
+
+            double pitch = isSpace
+                ? (0.96 + _rng.NextDouble() * 0.08)
+                : (0.92 + _rng.NextDouble() * 0.18);
+            float gain = isSpace ? 0.80f : 0.72f;
+            if (profile == SoundProfileKind.Silent) gain *= 0.62f;
+
+            EnqueueVoice(clip, pitch, gain);
+        }
+
         public void Play(CatSoundEffect effect)
         {
             if (!_enabled || _disposed || _masterVolume <= 0.01f) return;
+
+            if (effect == CatSoundEffect.KeyTap)
+            {
+                PlayKey(false);
+                return;
+            }
+            if (effect == CatSoundEffect.KeySpace)
+            {
+                PlayKey(true);
+                return;
+            }
 
             float[] clip;
             if (!_clips.TryGetValue(effect, out clip) || clip == null)
@@ -149,17 +198,7 @@ namespace CatKeyboard.Services
             double pitch = 1.0;
             float gain = 1.0f;
 
-            if (effect == CatSoundEffect.KeyTap)
-            {
-                pitch = 0.92 + _rng.NextDouble() * 0.18;
-                gain = 0.72f;
-            }
-            else if (effect == CatSoundEffect.KeySpace)
-            {
-                pitch = 0.96 + _rng.NextDouble() * 0.08;
-                gain = 0.80f;
-            }
-            else if (effect == CatSoundEffect.MouseClickLeft || effect == CatSoundEffect.MouseClickRight)
+            if (effect == CatSoundEffect.MouseClickLeft || effect == CatSoundEffect.MouseClickRight)
             {
                 pitch = 0.95 + _rng.NextDouble() * 0.10;
                 gain = 0.65f;
@@ -183,7 +222,34 @@ namespace CatKeyboard.Services
             {
                 gain = 0.78f;
             }
+            else if (effect == CatSoundEffect.RestChime)
+            {
+                gain = 0.84f;
+            }
 
+            EnqueueVoice(clip, pitch, gain);
+        }
+
+        public void PlayMeow(CatVariant variant)
+        {
+            if (!_enabled || _disposed || _masterVolume <= 0.01f) return;
+            CatSoundEffect baseEffect = CatCatalog.IsDarkMood(variant)
+                ? CatSoundEffect.MeowBlue
+                : CatSoundEffect.MeowSiamese;
+            float[] clip;
+            if (!_clips.TryGetValue(baseEffect, out clip) || clip == null) return;
+
+            double basePitch = 1.0;
+            if (variant == CatVariant.Orange) basePitch = 0.92;
+            else if (variant == CatVariant.Tuxedo) basePitch = 1.08;
+            else if (variant == CatVariant.Calico) basePitch = 1.06;
+
+            double pitch = basePitch * (0.96 + _rng.NextDouble() * 0.09);
+            EnqueueVoice(clip, pitch, 0.86f);
+        }
+
+        private void EnqueueVoice(float[] clip, double pitch, float gain)
+        {
             lock (_lock)
             {
                 if (_voices.Count >= MaxVoices)
@@ -198,11 +264,6 @@ namespace CatKeyboard.Services
                     Gain = gain
                 });
             }
-        }
-
-        public void PlayMeow(CatVariant variant)
-        {
-            Play(variant == CatVariant.Black ? CatSoundEffect.MeowBlue : CatSoundEffect.MeowSiamese);
         }
 
         private void StartAudioThread()
@@ -387,8 +448,24 @@ namespace CatKeyboard.Services
 
         private void PreSynthesizeClips()
         {
-            _clips[CatSoundEffect.KeyTap] = SynthMechanicalKey(235.0, 0.042, 0.42);
-            _clips[CatSoundEffect.KeySpace] = SynthMechanicalKey(152.0, 0.056, 0.50);
+            // 5 distinct mechanical & cute keyboard sound profiles
+            _profileTapClips[(int)SoundProfileKind.Thock] = SynthMechanicalKey(235.0, 0.042, 0.42);
+            _profileSpaceClips[(int)SoundProfileKind.Thock] = SynthMechanicalKey(152.0, 0.056, 0.50);
+
+            _profileTapClips[(int)SoundProfileKind.Clicky] = SynthClickyKey(3550.0, 290.0, 0.036);
+            _profileSpaceClips[(int)SoundProfileKind.Clicky] = SynthClickyKey(2800.0, 195.0, 0.048);
+
+            _profileTapClips[(int)SoundProfileKind.Tactile] = SynthTactileKey(390.0, 0.040);
+            _profileSpaceClips[(int)SoundProfileKind.Tactile] = SynthTactileKey(240.0, 0.052);
+
+            _profileTapClips[(int)SoundProfileKind.Silent] = SynthSilentKey(168.0, 0.032);
+            _profileSpaceClips[(int)SoundProfileKind.Silent] = SynthSilentKey(122.0, 0.042);
+
+            _profileTapClips[(int)SoundProfileKind.PawSoft] = SynthPawKey(320.0, 0.048);
+            _profileSpaceClips[(int)SoundProfileKind.PawSoft] = SynthPawKey(230.0, 0.062);
+
+            _clips[CatSoundEffect.KeyTap] = _profileTapClips[0];
+            _clips[CatSoundEffect.KeySpace] = _profileSpaceClips[0];
             _clips[CatSoundEffect.MouseClickLeft] = SynthMouseClick(2450.0, 0.022);
             _clips[CatSoundEffect.MouseClickRight] = SynthMouseClick(1980.0, 0.022);
             _clips[CatSoundEffect.MouseScroll] = SynthMouseScroll();
@@ -402,6 +479,7 @@ namespace CatKeyboard.Services
             _clips[CatSoundEffect.BadgeChime] = SynthArpeggio(new double[] { 1046.5, 1318.5, 1568.0 }, 0.055, 0.19);
             _clips[CatSoundEffect.ShiftDay] = SynthArpeggio(new double[] { 523.25, 659.25, 783.99, 1046.5 }, 0.075, 0.24);
             _clips[CatSoundEffect.ShiftNight] = SynthArpeggio(new double[] { 783.99, 659.25, 587.33, 523.25 }, 0.085, 0.26);
+            _clips[CatSoundEffect.RestChime] = SynthArpeggio(new double[] { 659.25, 783.99, 987.77, 1318.5 }, 0.095, 0.32);
         }
 
         private float[] SynthMechanicalKey(double baseFreq, double durationSec, double thockAmp)
@@ -415,18 +493,118 @@ namespace CatKeyboard.Services
             for (int i = 0; i < n; i++)
             {
                 double t = (double)i / SampleRate;
-                // Creamy keycap "thock" body resonance with quick pitch drop
                 double freq = baseFreq * (1.0 + 0.95 * Math.Exp(-t * 155.0));
                 phase += 2.0 * Math.PI * freq / SampleRate;
                 double body = Math.Sin(phase) * Math.Exp(-t * 82.0) * thockAmp;
 
-                // Subtle tactile switch snap in the first 7ms
                 double rawNoise = r.NextDouble() * 2.0 - 1.0;
                 lpNoise = lpNoise * 0.62 + rawNoise * 0.38;
                 double snap = lpNoise * Math.Exp(-t * 360.0) * 0.38;
 
                 double env = (i < 18) ? (i / 18.0) : 1.0;
                 buf[i] = (float)((body + snap) * env);
+            }
+            return buf;
+        }
+
+        private float[] SynthClickyKey(double clickFreq, double bodyFreq, double durationSec)
+        {
+            int n = (int)(SampleRate * durationSec);
+            float[] buf = new float[n];
+            Random r = new Random(112);
+            double lp = 0.0;
+
+            for (int i = 0; i < n; i++)
+            {
+                double t = (double)i / SampleRate;
+                double raw = r.NextDouble() * 2.0 - 1.0;
+                lp = lp * 0.28 + raw * 0.72;
+                double hp = raw - lp;
+
+                // Sharp click jacket snap + slight secondary rebound click at 6ms
+                double click1 = (Math.Sin(2.0 * Math.PI * clickFreq * t) * 0.45 + hp * 0.55) * Math.Exp(-t * 480.0);
+                double click2 = 0.0;
+                if (t > 0.006)
+                {
+                    double t2 = t - 0.006;
+                    click2 = (Math.Sin(2.0 * Math.PI * (clickFreq * 1.18) * t2) * 0.35 + hp * 0.30) * Math.Exp(-t2 * 420.0);
+                }
+                double body = Math.Sin(2.0 * Math.PI * bodyFreq * t) * Math.Exp(-t * 115.0) * 0.28;
+                double env = (i < 8) ? (i / 8.0) : 1.0;
+                buf[i] = (float)((click1 * 0.68 + click2 * 0.45 + body) * env);
+            }
+            return buf;
+        }
+
+        private float[] SynthTactileKey(double bumpFreq, double durationSec)
+        {
+            int n = (int)(SampleRate * durationSec);
+            float[] buf = new float[n];
+            Random r = new Random(123);
+            double phase = 0.0;
+            double lp = 0.0;
+
+            for (int i = 0; i < n; i++)
+            {
+                double t = (double)i / SampleRate;
+                double freq = bumpFreq * (0.72 + 0.55 * Math.Exp(-t * 140.0));
+                phase += 2.0 * Math.PI * freq / SampleRate;
+                double bump = Math.Sin(phase) * Math.Exp(-t * 105.0) * 0.36;
+
+                double raw = r.NextDouble() * 2.0 - 1.0;
+                lp = lp * 0.72 + raw * 0.28;
+                double tactileTick = lp * Math.Exp(-t * 280.0) * 0.28;
+                double secondary = (t > 0.008)
+                    ? Math.Sin(2.0 * Math.PI * (bumpFreq * 0.65) * (t - 0.008)) * Math.Exp(-(t - 0.008) * 140.0) * 0.22
+                    : 0.0;
+
+                double env = (i < 16) ? (i / 16.0) : 1.0;
+                buf[i] = (float)((bump + tactileTick + secondary) * env);
+            }
+            return buf;
+        }
+
+        private float[] SynthSilentKey(double lowFreq, double durationSec)
+        {
+            int n = (int)(SampleRate * durationSec);
+            float[] buf = new float[n];
+            Random r = new Random(134);
+            double lp1 = 0.0;
+            double lp2 = 0.0;
+
+            for (int i = 0; i < n; i++)
+            {
+                double t = (double)i / SampleRate;
+                double u = t / durationSec;
+                double raw = r.NextDouble() * 2.0 - 1.0;
+                lp1 = lp1 * 0.86 + raw * 0.14;
+                lp2 = lp2 * 0.84 + lp1 * 0.16;
+
+                double thump = Math.Sin(2.0 * Math.PI * lowFreq * t) * Math.Exp(-t * 110.0) * 0.26;
+                double cushion = lp2 * Math.Exp(-t * 180.0) * 0.28;
+                double env = Math.Sin(Math.Min(1.0, u * 4.0) * Math.PI * 0.5);
+                buf[i] = (float)((thump + cushion) * env);
+            }
+            return buf;
+        }
+
+        private float[] SynthPawKey(double startHz, double durationSec)
+        {
+            int n = (int)(SampleRate * durationSec);
+            float[] buf = new float[n];
+            double phase = 0.0;
+
+            for (int i = 0; i < n; i++)
+            {
+                double t = (double)i / SampleRate;
+                double u = t / durationSec;
+                // Cute soft plush pop pitch glide
+                double freq = startHz * (0.58 + 0.55 * Math.Exp(-t * 68.0));
+                phase += 2.0 * Math.PI * freq / SampleRate;
+                double pop = (Math.Sin(phase) * 0.72 + Math.Sin(phase * 2.0) * 0.18) * Math.Exp(-t * 62.0);
+                double chime = Math.Sin(2.0 * Math.PI * (startHz * 3.1) * t) * Math.Exp(-t * 145.0) * 0.12;
+                double env = Math.Min(1.0, u / 0.10) * Math.Min(1.0, (1.0 - u) / 0.25);
+                buf[i] = (float)((pop + chime) * env * 0.48);
             }
             return buf;
         }
@@ -475,7 +653,6 @@ namespace CatKeyboard.Services
                 double t = (double)i / SampleRate;
                 double u = t / durationSec;
 
-                // Smooth cat-like pitch arc: gentle rise to "ia" peak, soft glide down to "ow"
                 double freq;
                 if (u < 0.34)
                 {
@@ -488,11 +665,9 @@ namespace CatKeyboard.Services
                     freq = peakHz + (endHz - peakHz) * (a * a * (3.0 - 2.0 * a));
                 }
 
-                // Subtle cute vocal vibrato
                 freq *= (1.0 + Math.Sin(2.0 * Math.PI * 6.5 * t) * 0.012);
                 phase += 2.0 * Math.PI * freq / SampleRate;
 
-                // Soft vocal harmonic blend (warm rounded vowel timbre)
                 double vowelShift = Math.Sin(u * Math.PI);
                 double wave =
                     Math.Sin(phase) * 0.62 +
@@ -522,7 +697,6 @@ namespace CatKeyboard.Services
                 double t = (double)i / SampleRate;
                 double u = t / durationSec;
 
-                // Cozy 26Hz purr flutter modulating a soft warm chest rumble
                 double flutter = 0.55 + 0.45 * Math.Sin(2.0 * Math.PI * 26.0 * t);
                 double tone = Math.Sin(2.0 * Math.PI * 82.0 * t) * 0.45 + Math.Sin(2.0 * Math.PI * 164.0 * t) * 0.18;
 
@@ -544,12 +718,10 @@ namespace CatKeyboard.Services
             for (int i = 0; i < n; i++)
             {
                 double t = (double)i / SampleRate;
-                // Sparkling cat-collar metal bell partials
                 double s =
                     Math.Sin(2.0 * Math.PI * 2637.0 * t) * Math.Exp(-t * 14.0) * 0.42 +
                     Math.Sin(2.0 * Math.PI * 3951.0 * t) * Math.Exp(-t * 20.0) * 0.26 +
                     Math.Sin(2.0 * Math.PI * 5320.0 * t) * Math.Exp(-t * 28.0) * 0.16;
-                // Tiny secondary jingle bounce at 55ms
                 if (t > 0.055)
                 {
                     double t2 = t - 0.055;
@@ -611,11 +783,9 @@ namespace CatKeyboard.Services
             for (int i = 0; i < n; i++)
             {
                 double t = (double)i / SampleRate;
-                // Soft cushioned paw pat
                 double noise = r.NextDouble() * 2.0 - 1.0;
                 lp = lp * 0.58 + noise * 0.42;
                 double pat = (lp * 0.55 + Math.Sin(2.0 * Math.PI * 240.0 * t) * 0.45) * Math.Exp(-t * 95.0);
-                // Happy tiny pop chime right after pat
                 double pop = (Math.Sin(2.0 * Math.PI * 880.0 * t) * 0.32 + Math.Sin(2.0 * Math.PI * 1318.5 * t) * 0.20) * Math.Exp(-t * 22.0);
                 double env = (i < 16) ? (i / 16.0) : 1.0;
                 buf[i] = (float)((pat * 0.65 + pop * 0.55) * env * 0.72);

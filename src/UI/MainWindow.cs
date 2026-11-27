@@ -17,9 +17,13 @@ namespace CatKeyboard.UI
     public sealed class MainWindow : Window
     {
         private const int PrivacyHotkeyId = 9001;
+        private const int LockHotkeyId = 9002;
         private const uint VkP = 0x50;
+        private const uint VkL = 0x4C;
+        private const double EdgeSnapThreshold = 18.0;
 
         private readonly AppSettings _settings;
+        private readonly TypingStatsTracker _statsTracker;
         private readonly GlobalInputHook _inputHook;
         private readonly PrivacyGuard _privacyGuard;
         private readonly SoundEngine _soundEngine;
@@ -38,6 +42,11 @@ namespace CatKeyboard.UI
         private bool _isCursorOnCatInteractive;
         private bool _isExiting;
         private bool _privacyHotkeyAvailable;
+        private bool _lockHotkeyAvailable;
+        private bool _isAltTempUnlocked;
+        private bool _isDraggingWindow;
+        private bool _isFullscreenSuppressed;
+        private int _lastTooltipKeys = -1;
 
         private bool KeyboardProtected()
         {
@@ -46,13 +55,20 @@ namespace CatKeyboard.UI
 
         private string PrivacyMenuLabel
         {
-            get { return _privacyHotkeyAvailable ? "隐私模式 (Ctrl+Alt+P)" : "隐私模式（快捷键不可用）"; }
+            get { return _privacyHotkeyAvailable ? "隐私模式 (Ctrl+Alt+P)" : "隐私模式"; }
+        }
+
+        private string LockMenuLabel
+        {
+            get { return _lockHotkeyAvailable ? "锁定穿透 (Ctrl+Alt+L)" : "锁定位置与鼠标穿透"; }
         }
 
         public MainWindow()
         {
             _settings = AppSettings.Load();
             _settings.AutoStart = StartupManager.IsAutoStartEnabled();
+            _statsTracker = new TypingStatsTracker();
+            _statsTracker.RestReminderTriggered += OnRestReminderTriggered;
 
             Title = "猫猫敲键盘";
             WindowStyle = WindowStyle.None;
@@ -71,14 +87,12 @@ namespace CatKeyboard.UI
             };
             Content = _viewbox;
 
-            // Initial day/night cat resolution
             CatVariant initialVariant = ShiftScheduler.ResolveVariant(_settings, DateTime.Now);
             _renderer.SetInitialVariant(initialVariant);
 
             ApplyWindowAppearance();
             RestoreOrDefaultPosition();
 
-            // Mouse interactions on the widget
             MouseLeftButtonDown += OnWindowMouseLeftButtonDown;
             MouseRightButtonUp += OnWindowMouseRightButtonUp;
 
@@ -86,8 +100,11 @@ namespace CatKeyboard.UI
             _inputHook = new GlobalInputHook(KeyboardProtected);
             _soundEngine = new SoundEngine();
             _soundEngine.Volume = _settings.SoundVolume;
+            _soundEngine.SoundProfile = _settings.SoundProfile;
             _soundEngine.Enabled = _settings.SoundEnabled;
             _renderer.SoundRequested += OnRendererSoundRequested;
+            _renderer.MeowRequested += OnRendererMeowRequested;
+            _renderer.PetInteractionOccurred += OnRendererPetInteraction;
 
             _shiftTimer = new DispatcherTimer
             {
@@ -109,15 +126,19 @@ namespace CatKeyboard.UI
                 _hwndSource.AddHook(WndProc);
             }
 
-            // Hide from Alt+Tab and apply click-through state
             ApplyExtendedWindowStyles(hwnd);
 
-            // Global hotkey: Ctrl + Alt + P to toggle privacy mode
             _privacyHotkeyAvailable = NativeMethods.RegisterHotKey(
                 hwnd,
                 PrivacyHotkeyId,
                 NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
                 VkP);
+
+            _lockHotkeyAvailable = NativeMethods.RegisterHotKey(
+                hwnd,
+                LockHotkeyId,
+                NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
+                VkL);
         }
 
         private void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -130,11 +151,8 @@ namespace CatKeyboard.UI
             _lastFrameTick = Stopwatch.GetTimestamp();
             CompositionTarget.Rendering += OnCompositionRendering;
 
-            // Friendly greeting bubble on launch
-            string hello = (_renderer.CurrentVariant == CatVariant.White)
-                ? "☀ 暹罗猫就位!"
-                : "☾ 蓝猫就位!";
-            _renderer.ShowBubble(hello, BubbleKind.Shift, false);
+            string icon = CatCatalog.IsDarkMood(_renderer.CurrentVariant) ? "☾ " : "☀ ";
+            _renderer.ShowBubble(icon + CatCatalog.GetShortName(_renderer.CurrentVariant) + "就位!", BubbleKind.Shift, false);
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -151,12 +169,14 @@ namespace CatKeyboard.UI
             if (_hwndSource != null)
             {
                 NativeMethods.UnregisterHotKey(_hwndSource.Handle, PrivacyHotkeyId);
+                NativeMethods.UnregisterHotKey(_hwndSource.Handle, LockHotkeyId);
                 _hwndSource.RemoveHook(WndProc);
             }
 
             _inputHook.Dispose();
             _privacyGuard.Dispose();
             _soundEngine.Dispose();
+            _statsTracker.Flush();
 
             if (_trayIcon != null)
             {
@@ -175,10 +195,19 @@ namespace CatKeyboard.UI
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == PrivacyHotkeyId)
+            if (msg == NativeMethods.WM_HOTKEY)
             {
-                ToggleManualPrivacy();
-                handled = true;
+                int id = wParam.ToInt32();
+                if (id == PrivacyHotkeyId)
+                {
+                    ToggleManualPrivacy();
+                    handled = true;
+                }
+                else if (id == LockHotkeyId)
+                {
+                    ToggleLockClickThrough();
+                    handled = true;
+                }
             }
             return IntPtr.Zero;
         }
@@ -189,11 +218,9 @@ namespace CatKeyboard.UI
             double dt = (double)(nowTick - _lastFrameTick) / Stopwatch.Frequency;
             _lastFrameTick = nowTick;
 
-            // Update cursor hover & petting interactions (works even in click-through locked mode)
             UpdatePrivacyFeedback(KeyboardProtected());
-            UpdateCursorHoverInteraction();
+            UpdateCursorHoverAndAltUnlock();
 
-            // Drain mouse position update (zero-allocation volatile snapshot)
             double normX, normY;
             long moveTick;
             if (_inputHook.ConsumeMousePosition(out normX, out normY, out moveTick))
@@ -204,41 +231,73 @@ namespace CatKeyboard.UI
                 }
             }
 
-            // Drain discrete keyboard & mouse events
             InputEvent ev;
             while (_inputHook.TryDequeue(out ev))
             {
                 HandleInputEvent(ev);
             }
 
+            _statsTracker.Update(dt, _settings.RestReminderEnabled, _settings.RestReminderMinutes);
+            _renderer.TodayKeystrokes = _statsTracker.Today.KeyPresses;
+            _renderer.CurrentWpm = _statsTracker.CurrentWpm;
+
             UpdatePrivacyFeedback(KeyboardProtected());
             _renderer.Update(dt);
         }
 
-        private void UpdateCursorHoverInteraction()
+        private void UpdateCursorHoverAndAltUnlock()
         {
             NativeMethods.POINT pt;
             if (!NativeMethods.GetCursorPos(out pt))
             {
                 _isCursorOnCatInteractive = false;
+                SetAltTempUnlock(false);
                 return;
             }
 
+            bool insideBounds = false;
             try
             {
-                if (PresentationSource.FromVisual(_renderer) != null)
+                if (Visibility == Visibility.Visible && PresentationSource.FromVisual(_renderer) != null)
                 {
                     Point localPt = _renderer.PointFromScreen(new Point(pt.x, pt.y));
+                    insideBounds = localPt.X >= 0 && localPt.X <= CatCanvasRenderer.LogicalWidth &&
+                                   localPt.Y >= 80 && localPt.Y <= CatCanvasRenderer.LogicalHeight;
                     _renderer.UpdateCursorPosition(localPt, _settings.ShowBubbles && !_privacyGuard.IsManualPrivacy);
                     _isCursorOnCatInteractive = _renderer.IsPointOnCatInteractiveArea(localPt);
-                    return;
+                }
+                else
+                {
+                    _isCursorOnCatInteractive = false;
                 }
             }
             catch
             {
+                _isCursorOnCatInteractive = false;
             }
 
-            _isCursorOnCatInteractive = false;
+            if (_settings.IsLockedClickThrough && _settings.AltDragWhenLocked)
+            {
+                bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                bool shouldTempUnlock = _isDraggingWindow || (altDown && insideBounds);
+                SetAltTempUnlock(shouldTempUnlock);
+            }
+            else if (_isAltTempUnlocked)
+            {
+                SetAltTempUnlock(false);
+            }
+        }
+
+        private void SetAltTempUnlock(bool active)
+        {
+            if (_isAltTempUnlocked == active) return;
+            _isAltTempUnlocked = active;
+            _renderer.IsAltTempUnlockActive = active;
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                ApplyExtendedWindowStyles(hwnd);
+            }
         }
 
         private void UpdatePrivacyFeedback(bool protect)
@@ -261,6 +320,7 @@ namespace CatKeyboard.UI
                 {
                     if (ev.Kind == InputEventKind.KeyDown)
                     {
+                        _statsTracker.RecordKeyPress();
                         _renderer.TapWithoutKeyPosition();
                         if (_settings.ShowBubbles && !_privacyGuard.IsManualPrivacy &&
                             _settings.PrivacyAutoPassword && _privacyGuard.IsPasswordFocused &&
@@ -272,19 +332,24 @@ namespace CatKeyboard.UI
                     return;
                 }
             }
+
             switch (ev.Kind)
             {
                 case InputEventKind.KeyDown:
                 {
                     bool isAutoRepeat = _pressedKeys.Contains(ev.VkCode);
                     _pressedKeys.Add(ev.VkCode);
+                    if (!isAutoRepeat)
+                    {
+                        _statsTracker.RecordKeyPress();
+                    }
                     _renderer.OnKeyDown(ev.VkCode);
 
-                    if (_settings.SoundEnabled && _settings.SoundTyping &&
+                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping &&
                         (!isAutoRepeat || ev.VkCode == 0x08 || ev.VkCode == 0x2E || ev.VkCode == 0x20))
                     {
                         bool isBigKey = (ev.VkCode == 0x20 || ev.VkCode == 0x0D || ev.VkCode == 0x08);
-                        _soundEngine.Play(isBigKey ? CatSoundEffect.KeySpace : CatSoundEffect.KeyTap);
+                        _soundEngine.PlayKey(isBigKey);
                     }
 
                     if (KeyFormatter.IsModifier(ev.VkCode))
@@ -296,10 +361,7 @@ namespace CatKeyboard.UI
                     }
                     else
                     {
-                        // A main key was pressed, so cancel pending solo modifier bubble
                         _pendingSoloModifierVk = 0;
-
-                        // Emit bubble on fresh press, or repeat for Backspace/Delete/Arrows/Space
                         bool allowRepeatBubble = (ev.VkCode == 0x08 || ev.VkCode == 0x2E ||
                             (ev.VkCode >= 0x25 && ev.VkCode <= 0x28));
                         if (!isAutoRepeat || allowRepeatBubble)
@@ -314,7 +376,6 @@ namespace CatKeyboard.UI
                     _pressedKeys.Remove(ev.VkCode);
                     _renderer.OnKeyUp(ev.VkCode);
 
-                    // If user tapped a modifier key alone (like Win or Ctrl), show it cleanly on release
                     if (_pendingSoloModifierVk == ev.VkCode)
                     {
                         _pendingSoloModifierVk = 0;
@@ -328,8 +389,9 @@ namespace CatKeyboard.UI
                     {
                         break;
                     }
+                    _statsTracker.RecordMouseClick();
                     _renderer.OnMouseButtonDown(ev.MouseButton);
-                    if (_settings.SoundEnabled && _settings.SoundTyping)
+                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
                     {
                         _soundEngine.Play(ev.MouseButton == MouseButtonKind.Right
                             ? CatSoundEffect.MouseClickRight
@@ -346,11 +408,12 @@ namespace CatKeyboard.UI
                 case InputEventKind.MouseWheel:
                 {
                     _renderer.OnMouseWheel(ev.WheelDelta);
-                    if (_settings.SoundEnabled && _settings.SoundTyping)
+                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
                     {
                         _soundEngine.Play(CatSoundEffect.MouseScroll);
                     }
-                    if (_settings.ShowBubbles && _settings.ShowScrollBubbles && !_privacyGuard.IsManualPrivacy)
+                    if (_settings.ShowBubbles && _settings.BubbleFilter == BubbleFilterMode.All &&
+                        _settings.ShowScrollBubbles && !_privacyGuard.IsManualPrivacy)
                     {
                         string label = ev.WheelDelta > 0 ? "滚轮 ↑" : "滚轮 ↓";
                         _renderer.ShowBubble(label, BubbleKind.Mouse, true);
@@ -366,6 +429,13 @@ namespace CatKeyboard.UI
             {
                 return;
             }
+            if (_settings.BubbleFilter == BubbleFilterMode.ShortcutsOnly)
+            {
+                if (KeyFormatter.IsModifier(ev.VkCode) || (!ev.Ctrl && !ev.Alt && !ev.Win))
+                {
+                    return;
+                }
+            }
 
             string label = KeyFormatter.FormatKey(ev.VkCode, ev.Ctrl, ev.Alt, ev.Shift, ev.Win);
             if (!string.IsNullOrEmpty(label))
@@ -376,7 +446,7 @@ namespace CatKeyboard.UI
 
         private void EmitMouseButtonBubble(MouseButtonKind button)
         {
-            if (!_settings.ShowBubbles || _privacyGuard.IsManualPrivacy)
+            if (!_settings.ShowBubbles || _settings.BubbleFilter == BubbleFilterMode.ShortcutsOnly || _privacyGuard.IsManualPrivacy)
             {
                 return;
             }
@@ -398,20 +468,81 @@ namespace CatKeyboard.UI
 
         private void OnShiftTimerTick(object sender, EventArgs e)
         {
-            CatVariant desired = ShiftScheduler.ResolveVariant(_settings, DateTime.Now);
+            DateTime now = DateTime.Now;
+            CatVariant desired = ShiftScheduler.ResolveVariant(_settings, now);
+            _renderer.IsDayAmbient = (_settings.ShiftMode == ShiftMode.Auto)
+                ? ShiftScheduler.IsDayWindow(_settings, now)
+                : !CatCatalog.IsDarkMood(desired);
+
             if (desired != _renderer.CurrentVariant)
             {
                 _renderer.StartShiftHandover(desired, false);
                 UpdateTrayIconForVariant(desired);
+                if (_settingsWindow != null) _settingsWindow.SyncActiveCat(desired);
             }
+
+            UpdateFullscreenSuppression();
+            UpdateTrayTooltipText();
+        }
+
+        private void UpdateFullscreenSuppression()
+        {
+            if (_settings.FullscreenBehavior == FullscreenBehavior.DoNothing)
+            {
+                ApplyFullscreenSuppressionState(false);
+                return;
+            }
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            bool isFs = FullscreenWatcher.IsFullscreenAppOnMonitor(hwnd);
+            ApplyFullscreenSuppressionState(isFs);
+        }
+
+        private void ApplyFullscreenSuppressionState(bool suppressed)
+        {
+            bool shouldHide = suppressed && _settings.FullscreenBehavior == FullscreenBehavior.HideAndMute;
+            Visibility desiredVis = shouldHide ? Visibility.Hidden : Visibility.Visible;
+            if (Visibility != desiredVis)
+            {
+                Visibility = desiredVis;
+            }
+
+            if (_isFullscreenSuppressed != suppressed)
+            {
+                _isFullscreenSuppressed = suppressed;
+                if (_soundEngine != null)
+                {
+                    _soundEngine.Enabled = _settings.SoundEnabled && !suppressed;
+                }
+            }
+        }
+
+        private void OnRestReminderTriggered(int minutes)
+        {
+            if (_isFullscreenSuppressed) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _renderer.TriggerRestReminder(minutes);
+            }));
         }
 
         private void OnWindowMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            if (_settings.IsLockedClickThrough) return;
+            if (_settings.IsLockedClickThrough && !_isAltTempUnlocked) return;
+
             Point clickPt = e.GetPosition(_renderer);
+
+            // Check hover mini-toolbar buttons FIRST so clicking them never initiates DragMove
+            WidgetToolbarAction toolbarAction = _renderer.HitTestToolbar(clickPt);
+            if (toolbarAction != WidgetToolbarAction.None)
+            {
+                e.Handled = true;
+                ExecuteToolbarAction(toolbarAction);
+                return;
+            }
+
             double startLeft = Left;
             double startTop = Top;
+            _isDraggingWindow = true;
             try
             {
                 DragMove();
@@ -419,22 +550,66 @@ namespace CatKeyboard.UI
             catch
             {
             }
+            finally
+            {
+                _isDraggingWindow = false;
+            }
 
             bool didDrag = (Math.Abs(Left - startLeft) > 2.0 || Math.Abs(Top - startTop) > 2.0);
             if (didDrag)
             {
+                if (_settings.SnapToEdges)
+                {
+                    SnapPositionToMonitorEdges();
+                }
                 ClampPositionToScreen();
                 SaveWindowPosition();
             }
             else
             {
+                if (_statsTracker.IsReminderPending)
+                {
+                    _statsTracker.AcknowledgeRestReminder();
+                }
                 _renderer.OnCatClick(clickPt);
             }
         }
 
+        private void ExecuteToolbarAction(WidgetToolbarAction action)
+        {
+            switch (action)
+            {
+                case WidgetToolbarAction.NextCat:
+                    CycleNextCat();
+                    break;
+                case WidgetToolbarAction.ToggleSound:
+                    ToggleSoundEnabled();
+                    break;
+                case WidgetToolbarAction.TogglePrivacy:
+                    ToggleManualPrivacy();
+                    break;
+                case WidgetToolbarAction.ToggleLock:
+                    ToggleLockClickThrough();
+                    break;
+                case WidgetToolbarAction.OpenSettings:
+                    OpenSettingsWindow();
+                    break;
+            }
+        }
+
+        private void CycleNextCat()
+        {
+            CatVariant next = CatCatalog.NextBreed(_renderer.CurrentVariant);
+            _settings.ShiftMode = ShiftMode.Fixed;
+            _settings.FixedCatVariant = next;
+            _settings.Save();
+            ApplyWindowAppearance();
+            RefreshTrayMenu();
+        }
+
         private void OnWindowMouseRightButtonUp(object sender, MouseButtonEventArgs e)
         {
-            if (_settings.IsLockedClickThrough) return;
+            if (_settings.IsLockedClickThrough && !_isAltTempUnlocked) return;
             ContextMenu menu = BuildWpfContextMenu();
             menu.PlacementTarget = this;
             menu.IsOpen = true;
@@ -444,9 +619,21 @@ namespace CatKeyboard.UI
         private void ApplyWindowAppearance()
         {
             _renderer.UseCompactLegends = _settings.Scale < 0.8;
+            _renderer.KeyboardTheme = _settings.KeyboardTheme;
+            _renderer.Accessory = _settings.Accessory;
+            _renderer.StatsOverlayMode = _settings.StatsOverlayMode;
+            _renderer.IsSoundEnabled = _settings.SoundEnabled;
+            _renderer.IsLockedClickThrough = _settings.IsLockedClickThrough;
+
             Width = CatCanvasRenderer.LogicalWidth * _settings.Scale;
             Height = CatCanvasRenderer.LogicalHeight * _settings.Scale;
             Opacity = _settings.Opacity;
+
+            if (!_settings.IsLockedClickThrough || !_settings.AltDragWhenLocked)
+            {
+                _isAltTempUnlocked = false;
+                _renderer.IsAltTempUnlockActive = false;
+            }
 
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd != IntPtr.Zero)
@@ -457,15 +644,27 @@ namespace CatKeyboard.UI
             if (_soundEngine != null)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
-                _soundEngine.Enabled = _settings.SoundEnabled;
+                _soundEngine.SoundProfile = _settings.SoundProfile;
+                _soundEngine.Enabled = _settings.SoundEnabled && !_isFullscreenSuppressed;
             }
 
-            CatVariant desired = ShiftScheduler.ResolveVariant(_settings, DateTime.Now);
+            DateTime now = DateTime.Now;
+            CatVariant desired = ShiftScheduler.ResolveVariant(_settings, now);
+            _renderer.IsDayAmbient = (_settings.ShiftMode == ShiftMode.Auto)
+                ? ShiftScheduler.IsDayWindow(_settings, now)
+                : !CatCatalog.IsDarkMood(desired);
+
             if (desired != _renderer.CurrentVariant)
             {
                 _renderer.StartShiftHandover(desired, false);
                 UpdateTrayIconForVariant(desired);
             }
+            if (_settingsWindow != null)
+            {
+                _settingsWindow.SyncActiveCat(desired);
+            }
+            UpdateFullscreenSuppression();
+            _renderer.InvalidateVisual();
         }
 
         private void ApplyExtendedWindowStyles(IntPtr hwnd)
@@ -473,7 +672,8 @@ namespace CatKeyboard.UI
             int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
             exStyle |= NativeMethods.WS_EX_TOOLWINDOW;
 
-            if (_settings.IsLockedClickThrough)
+            bool clickThrough = _settings.IsLockedClickThrough && !_isAltTempUnlocked;
+            if (clickThrough)
             {
                 exStyle |= NativeMethods.WS_EX_TRANSPARENT;
             }
@@ -505,6 +705,33 @@ namespace CatKeyboard.UI
             Left = work.Right - Width - 24.0;
             Top = work.Bottom - Height - 12.0;
             SaveWindowPosition();
+        }
+
+        private void SnapPositionToMonitorEdges()
+        {
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source == null || source.CompositionTarget == null) return;
+                Matrix toDevice = source.CompositionTarget.TransformToDevice;
+                Matrix fromDevice = source.CompositionTarget.TransformFromDevice;
+
+                Point centerDev = toDevice.Transform(new Point(Left + Width * 0.5, Top + Height * 0.5));
+                WinForms.Screen screen = WinForms.Screen.FromPoint(new System.Drawing.Point((int)centerDev.X, (int)centerDev.Y));
+                System.Drawing.Rectangle wa = screen.WorkingArea;
+
+                Point waTopLeft = fromDevice.Transform(new Point(wa.Left, wa.Top));
+                Point waBotRight = fromDevice.Transform(new Point(wa.Right, wa.Bottom));
+
+                if (Math.Abs(Left - waTopLeft.X) <= EdgeSnapThreshold) Left = waTopLeft.X;
+                else if (Math.Abs((Left + Width) - waBotRight.X) <= EdgeSnapThreshold) Left = waBotRight.X - Width;
+
+                if (Math.Abs(Top - waTopLeft.Y) <= EdgeSnapThreshold) Top = waTopLeft.Y;
+                else if (Math.Abs((Top + Height) - waBotRight.Y) <= EdgeSnapThreshold) Top = waBotRight.Y - Height;
+            }
+            catch
+            {
+            }
         }
 
         private void ClampPositionToScreen()
@@ -549,10 +776,25 @@ namespace CatKeyboard.UI
             RefreshTrayMenu();
         }
 
+        private void ToggleLockClickThrough()
+        {
+            _settings.IsLockedClickThrough = !_settings.IsLockedClickThrough;
+            _settings.Save();
+            ApplyWindowAppearance();
+            _renderer.ShowBubble(
+                _settings.IsLockedClickThrough ? "已锁定鼠标穿透" : "已解锁位置",
+                BubbleKind.Privacy,
+                false);
+            RefreshTrayMenu();
+        }
+
         private void PreviewHandoverAnimation()
         {
             CatVariant scheduled = ShiftScheduler.ResolveVariant(_settings, DateTime.Now);
-            CatVariant other = scheduled == CatVariant.White ? CatVariant.Black : CatVariant.White;
+            CatVariant other = (_settings.ShiftMode == ShiftMode.Auto)
+                ? (scheduled == _settings.DayCatVariant ? _settings.NightCatVariant : _settings.DayCatVariant)
+                : CatCatalog.NextBreed(scheduled);
+            if (other == scheduled) other = CatCatalog.NextBreed(scheduled);
             _renderer.SetInitialVariant(other);
             _renderer.StartShiftHandover(scheduled, true);
         }
@@ -561,12 +803,16 @@ namespace CatKeyboard.UI
         {
             if (_settingsWindow != null && _settingsWindow.IsLoaded)
             {
+                _settingsWindow.SyncActiveCat(_renderer.CurrentVariant);
+                _settingsWindow.RefreshStats();
                 _settingsWindow.Activate();
                 return;
             }
 
             _settingsWindow = new SettingsWindow(
                 _settings,
+                _statsTracker,
+                _renderer.CurrentVariant,
                 delegate
                 {
                     ApplyWindowAppearance();
@@ -575,7 +821,10 @@ namespace CatKeyboard.UI
                 },
                 PreviewHandoverAnimation,
                 ResetPositionToBottomRight,
-                PreviewSoundSample, _privacyHotkeyAvailable);
+                PreviewSoundSample,
+                PreviewSoundProfileSample,
+                _privacyHotkeyAvailable,
+                _lockHotkeyAvailable);
 
             _settingsWindow.Closed += delegate { _settingsWindow = null; };
             _settingsWindow.Show();
@@ -584,10 +833,23 @@ namespace CatKeyboard.UI
 
         private void OnRendererSoundRequested(CatSoundEffect effect)
         {
-            if (_settings.SoundEnabled && _settings.SoundInteract)
+            if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
             {
                 _soundEngine.Play(effect);
             }
+        }
+
+        private void OnRendererMeowRequested(CatVariant variant)
+        {
+            if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
+            {
+                _soundEngine.PlayMeow(variant);
+            }
+        }
+
+        private void OnRendererPetInteraction()
+        {
+            _statsTracker.RecordPetInteraction();
         }
 
         private void PreviewSoundSample()
@@ -600,12 +862,22 @@ namespace CatKeyboard.UI
             }
         }
 
+        private void PreviewSoundProfileSample(SoundProfileKind profile)
+        {
+            if (_settings.SoundEnabled)
+            {
+                _soundEngine.Volume = _settings.SoundVolume;
+                _soundEngine.Enabled = true;
+                _soundEngine.PlayKeyForProfile(profile, false);
+            }
+        }
+
         private void ToggleSoundEnabled()
         {
             _settings.SoundEnabled = !_settings.SoundEnabled;
             _settings.Save();
             ApplyWindowAppearance();
-            if (_settings.SoundEnabled)
+            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
             {
                 _soundEngine.PlayMeow(_renderer.CurrentVariant);
             }
@@ -634,13 +906,25 @@ namespace CatKeyboard.UI
             System.Drawing.Icon oldIcon = _currentTrayDrawingIcon;
             _currentTrayDrawingIcon = newIcon;
             _trayIcon.Icon = newIcon;
-            _trayIcon.Text = (variant == CatVariant.White)
-                ? "猫猫敲键盘 · 暹罗猫当班"
-                : "猫猫敲键盘 · 蓝猫当班";
+            _lastTooltipKeys = -1;
+            UpdateTrayTooltipText();
             if (oldIcon != null)
             {
                 oldIcon.Dispose();
             }
+        }
+
+        private void UpdateTrayTooltipText()
+        {
+            if (_trayIcon == null) return;
+            int keys = _statsTracker.Today.KeyPresses;
+            if (keys == _lastTooltipKeys) return;
+            _lastTooltipKeys = keys;
+
+            string text = string.Format("猫猫敲键盘 · {0} · 今日 {1:N0} 键",
+                CatCatalog.GetShortName(_renderer.CurrentVariant), keys);
+            if (text.Length > 63) text = text.Substring(0, 63);
+            _trayIcon.Text = text;
         }
 
         private void RefreshTrayMenu(bool syncSettings = true)
@@ -650,20 +934,22 @@ namespace CatKeyboard.UI
 
             WinForms.ContextMenuStrip menu = new WinForms.ContextMenuStrip();
 
-            WinForms.ToolStripMenuItem autoItem = new WinForms.ToolStripMenuItem("自动换岗 (" +
+            WinForms.ToolStripMenuItem autoItem = new WinForms.ToolStripMenuItem("自动排班 (" +
                 string.Format("{0:D2}:{1:D2} / {2:D2}:{3:D2}",
                     _settings.DayStartHour, _settings.DayStartMinute,
                     _settings.NightStartHour, _settings.NightStartMinute) + ")");
             autoItem.Checked = (_settings.ShiftMode == ShiftMode.Auto);
-            autoItem.Click += delegate { SetShiftMode(ShiftMode.Auto); };
+            autoItem.Click += delegate { SetShiftMode(ShiftMode.Auto, _settings.DayCatVariant); };
 
-            WinForms.ToolStripMenuItem whiteItem = new WinForms.ToolStripMenuItem("切换暹罗猫 (日班)");
-            whiteItem.Checked = (_settings.ShiftMode == ShiftMode.ForceWhite);
-            whiteItem.Click += delegate { SetShiftMode(ShiftMode.ForceWhite); };
-
-            WinForms.ToolStripMenuItem blackItem = new WinForms.ToolStripMenuItem("切换蓝猫 (夜班)");
-            blackItem.Checked = (_settings.ShiftMode == ShiftMode.ForceBlack);
-            blackItem.Click += delegate { SetShiftMode(ShiftMode.ForceBlack); };
+            WinForms.ToolStripMenuItem breedsMenu = new WinForms.ToolStripMenuItem("切换猫猫品种");
+            for (int i = 0; i < CatCatalog.AllBreeds.Length; i++)
+            {
+                CatVariant breed = CatCatalog.AllBreeds[i];
+                WinForms.ToolStripMenuItem bItem = new WinForms.ToolStripMenuItem(CatCatalog.GetDisplayName(breed));
+                bItem.Checked = (_settings.ShiftMode != ShiftMode.Auto && ShiftScheduler.ResolveVariant(_settings, DateTime.Now) == breed);
+                bItem.Click += delegate { SetShiftMode(ShiftMode.Fixed, breed); };
+                breedsMenu.DropDownItems.Add(bItem);
+            }
 
             WinForms.ToolStripMenuItem previewItem = new WinForms.ToolStripMenuItem("演示换岗动画");
             previewItem.Click += delegate { Dispatcher.BeginInvoke(new Action(PreviewHandoverAnimation)); };
@@ -689,18 +975,9 @@ namespace CatKeyboard.UI
             privacyItem.Checked = _privacyGuard.IsManualPrivacy;
             privacyItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ToggleManualPrivacy)); };
 
-            WinForms.ToolStripMenuItem lockItem = new WinForms.ToolStripMenuItem("锁定位置与鼠标穿透");
+            WinForms.ToolStripMenuItem lockItem = new WinForms.ToolStripMenuItem(LockMenuLabel);
             lockItem.Checked = _settings.IsLockedClickThrough;
-            lockItem.Click += delegate
-            {
-                Dispatcher.BeginInvoke(new Action(delegate
-                {
-                    _settings.IsLockedClickThrough = !_settings.IsLockedClickThrough;
-                    _settings.Save();
-                    ApplyWindowAppearance();
-                    RefreshTrayMenu();
-                }));
-            };
+            lockItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ToggleLockClickThrough)); };
 
             WinForms.ToolStripMenuItem settingsItem = new WinForms.ToolStripMenuItem("设置...");
             settingsItem.Click += delegate { Dispatcher.BeginInvoke(new Action(OpenSettingsWindow)); };
@@ -712,8 +989,7 @@ namespace CatKeyboard.UI
             exitItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ExitApplication)); };
 
             menu.Items.Add(autoItem);
-            menu.Items.Add(whiteItem);
-            menu.Items.Add(blackItem);
+            menu.Items.Add(breedsMenu);
             menu.Items.Add(previewItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(bubbleItem);
@@ -737,9 +1013,16 @@ namespace CatKeyboard.UI
         {
             ContextMenu menu = new ContextMenu();
 
-            menu.Items.Add(MakeWpfItem("自动换岗", _settings.ShiftMode == ShiftMode.Auto, delegate { SetShiftMode(ShiftMode.Auto); }));
-            menu.Items.Add(MakeWpfItem("切换暹罗猫", _settings.ShiftMode == ShiftMode.ForceWhite, delegate { SetShiftMode(ShiftMode.ForceWhite); }));
-            menu.Items.Add(MakeWpfItem("切换蓝猫", _settings.ShiftMode == ShiftMode.ForceBlack, delegate { SetShiftMode(ShiftMode.ForceBlack); }));
+            menu.Items.Add(MakeWpfItem("自动排班", _settings.ShiftMode == ShiftMode.Auto, delegate { SetShiftMode(ShiftMode.Auto, _settings.DayCatVariant); }));
+
+            MenuItem breedSub = new MenuItem { Header = "切换猫猫品种" };
+            for (int i = 0; i < CatCatalog.AllBreeds.Length; i++)
+            {
+                CatVariant breed = CatCatalog.AllBreeds[i];
+                bool isCurrent = (_settings.ShiftMode != ShiftMode.Auto && ShiftScheduler.ResolveVariant(_settings, DateTime.Now) == breed);
+                breedSub.Items.Add(MakeWpfItem(CatCatalog.GetDisplayName(breed), isCurrent, delegate { SetShiftMode(ShiftMode.Fixed, breed); }));
+            }
+            menu.Items.Add(breedSub);
             menu.Items.Add(MakeWpfItem("演示换岗动画", false, PreviewHandoverAnimation));
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeWpfItem("显示键鼠气泡", _settings.ShowBubbles, delegate
@@ -751,13 +1034,7 @@ namespace CatKeyboard.UI
             }));
             menu.Items.Add(MakeWpfItem("开启音效", _settings.SoundEnabled, ToggleSoundEnabled));
             menu.Items.Add(MakeWpfItem(PrivacyMenuLabel, _privacyGuard.IsManualPrivacy, ToggleManualPrivacy));
-            menu.Items.Add(MakeWpfItem("锁定并鼠标穿透", _settings.IsLockedClickThrough, delegate
-            {
-                _settings.IsLockedClickThrough = !_settings.IsLockedClickThrough;
-                _settings.Save();
-                ApplyWindowAppearance();
-                RefreshTrayMenu();
-            }));
+            menu.Items.Add(MakeWpfItem(LockMenuLabel, _settings.IsLockedClickThrough, ToggleLockClickThrough));
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeWpfItem("设置...", false, OpenSettingsWindow));
             menu.Items.Add(MakeWpfItem("退出", false, ExitApplication));
@@ -776,18 +1053,17 @@ namespace CatKeyboard.UI
             return item;
         }
 
-        private void SetShiftMode(ShiftMode mode)
+        private void SetShiftMode(ShiftMode mode, CatVariant fixedBreed)
         {
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 _settings.ShiftMode = mode;
-                _settings.Save();
-                CatVariant desired = ShiftScheduler.ResolveVariant(_settings, DateTime.Now);
-                if (desired != _renderer.CurrentVariant)
+                if (mode == ShiftMode.Fixed)
                 {
-                    _renderer.StartShiftHandover(desired, false);
-                    UpdateTrayIconForVariant(desired);
+                    _settings.FixedCatVariant = fixedBreed;
                 }
+                _settings.Save();
+                ApplyWindowAppearance();
                 RefreshTrayMenu();
             }));
         }
@@ -799,24 +1075,17 @@ namespace CatKeyboard.UI
 
             if (_trayIcon != null)
             {
-                if (_trayIcon.ContextMenuStrip != null)
-                {
-                    _trayIcon.ContextMenuStrip.Close();
-                    _trayIcon.ContextMenuStrip.Dispose();
-                    _trayIcon.ContextMenuStrip = null;
-                }
                 _trayIcon.Visible = false;
-                _trayIcon.Dispose();
-                _trayIcon = null;
             }
-            Hide();
-
             if (_settingsWindow != null)
             {
                 _settingsWindow.Close();
             }
             Close();
-            Application.Current.Shutdown();
+            if (Application.Current != null)
+            {
+                Application.Current.Shutdown();
+            }
         }
     }
 }

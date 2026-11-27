@@ -7,21 +7,162 @@ namespace CatKeyboard.Models
 {
     public enum CatVariant
     {
-        White = 0,
-        Black = 1
+        White = 0,   // 暹罗猫 (Siamese)
+        Black = 1,   // 英短蓝猫 (British Shorthair Blue)
+        Orange = 2,  // 橘猫 (Orange Tabby)
+        Tuxedo = 3,  // 奶牛猫 (Tuxedo)
+        Calico = 4   // 三花猫 (Calico)
     }
 
     public enum ShiftMode
     {
         Auto = 0,
         ForceWhite = 1,
-        ForceBlack = 2
+        ForceBlack = 2,
+        Fixed = 3
     }
 
     public enum PrivacyMaskStyle
     {
         MaskDots = 0,
         HideCompletely = 1
+    }
+
+    public enum BubbleFilterMode
+    {
+        All = 0,
+        ShortcutsOnly = 1
+    }
+
+    public enum SoundProfileKind
+    {
+        Thock = 0,
+        Clicky = 1,
+        Tactile = 2,
+        Silent = 3,
+        PawSoft = 4
+    }
+
+    public enum KeyboardThemeKind
+    {
+        Auto = 0,
+        WarmCream = 1,
+        NightAmber = 2,
+        SakuraPink = 3,
+        MatchaGreen = 4,
+        CyberDark = 5
+    }
+
+    public enum CatAccessoryKind
+    {
+        None = 0,
+        RoundGlasses = 1,
+        BowTie = 2,
+        Headphones = 3,
+        MiniCrown = 4
+    }
+
+    public enum FullscreenBehavior
+    {
+        HideAndMute = 0,
+        MuteOnly = 1,
+        DoNothing = 2
+    }
+
+    public enum StatsOverlayMode
+    {
+        SmartHover = 0,
+        Always = 1,
+        Off = 2
+    }
+
+    public static class CatCatalog
+    {
+        public static readonly CatVariant[] AllBreeds = new CatVariant[]
+        {
+            CatVariant.White,
+            CatVariant.Black,
+            CatVariant.Orange,
+            CatVariant.Tuxedo,
+            CatVariant.Calico
+        };
+
+        public static string GetDisplayName(CatVariant variant)
+        {
+            switch (variant)
+            {
+                case CatVariant.White: return "暹罗猫";
+                case CatVariant.Black: return "英短蓝猫";
+                case CatVariant.Orange: return "橘猫";
+                case CatVariant.Tuxedo: return "奶牛猫";
+                case CatVariant.Calico: return "三花猫";
+                default: return "暹罗猫";
+            }
+        }
+
+        public static string GetShortName(CatVariant variant)
+        {
+            switch (variant)
+            {
+                case CatVariant.White: return "暹罗猫";
+                case CatVariant.Black: return "蓝猫";
+                case CatVariant.Orange: return "大橘";
+                case CatVariant.Tuxedo: return "奶牛猫";
+                case CatVariant.Calico: return "三花猫";
+                default: return "暹罗猫";
+            }
+        }
+
+        public static bool IsDarkMood(CatVariant variant)
+        {
+            return variant == CatVariant.Black || variant == CatVariant.Tuxedo;
+        }
+
+        public static CatVariant NextBreed(CatVariant current)
+        {
+            int next = ((int)current + 1) % AllBreeds.Length;
+            return (CatVariant)next;
+        }
+
+        public static string GetSoundProfileName(SoundProfileKind profile)
+        {
+            switch (profile)
+            {
+                case SoundProfileKind.Thock: return "麻将音";
+                case SoundProfileKind.Clicky: return "清脆青轴";
+                case SoundProfileKind.Tactile: return "段落茶轴";
+                case SoundProfileKind.Silent: return "静音软垫";
+                case SoundProfileKind.PawSoft: return "猫爪肉垫";
+                default: return "麻将音";
+            }
+        }
+
+        public static string GetKeyboardThemeName(KeyboardThemeKind theme)
+        {
+            switch (theme)
+            {
+                case KeyboardThemeKind.Auto: return "随猫自动";
+                case KeyboardThemeKind.WarmCream: return "奶油暖白";
+                case KeyboardThemeKind.NightAmber: return "暗夜琥珀";
+                case KeyboardThemeKind.SakuraPink: return "樱花粉键";
+                case KeyboardThemeKind.MatchaGreen: return "抹茶奶绿";
+                case KeyboardThemeKind.CyberDark: return "极客赛博";
+                default: return "随猫自动";
+            }
+        }
+
+        public static string GetAccessoryName(CatAccessoryKind accessory)
+        {
+            switch (accessory)
+            {
+                case CatAccessoryKind.None: return "无配饰";
+                case CatAccessoryKind.RoundGlasses: return "圆框眼镜";
+                case CatAccessoryKind.BowTie: return "蝴蝶结";
+                case CatAccessoryKind.Headphones: return "头戴耳机";
+                case CatAccessoryKind.MiniCrown: return "迷你皇冠";
+                default: return "无配饰";
+            }
+        }
     }
 
     [DataContract]
@@ -51,6 +192,22 @@ namespace CatKeyboard.Models
         [DataMember] public bool SoundInteract { get; set; }
         [DataMember] public double SoundVolume { get; set; }
 
+        // V2 extended settings (fully backward-compatible with v1 settings.json)
+        [DataMember] public bool V2Initialized { get; set; }
+        [DataMember] public int DayCatVariantValue { get; set; }
+        [DataMember] public int NightCatVariantValue { get; set; }
+        [DataMember] public int FixedCatVariantValue { get; set; }
+        [DataMember] public int KeyboardThemeValue { get; set; }
+        [DataMember] public int AccessoryValue { get; set; }
+        [DataMember] public int BubbleFilterValue { get; set; }
+        [DataMember] public int SoundProfileValue { get; set; }
+        [DataMember] public int FullscreenBehaviorValue { get; set; }
+        [DataMember] public int StatsOverlayModeValue { get; set; }
+        [DataMember] public bool SnapToEdges { get; set; }
+        [DataMember] public bool AltDragWhenLocked { get; set; }
+        [DataMember] public bool RestReminderEnabled { get; set; }
+        [DataMember] public int RestReminderMinutes { get; set; }
+
         public ShiftMode ShiftMode
         {
             get { return (ShiftMode)ShiftModeValue; }
@@ -61,6 +218,60 @@ namespace CatKeyboard.Models
         {
             get { return (PrivacyMaskStyle)PrivacyMaskStyleValue; }
             set { PrivacyMaskStyleValue = (int)value; }
+        }
+
+        public CatVariant DayCatVariant
+        {
+            get { return (CatVariant)DayCatVariantValue; }
+            set { DayCatVariantValue = (int)value; }
+        }
+
+        public CatVariant NightCatVariant
+        {
+            get { return (CatVariant)NightCatVariantValue; }
+            set { NightCatVariantValue = (int)value; }
+        }
+
+        public CatVariant FixedCatVariant
+        {
+            get { return (CatVariant)FixedCatVariantValue; }
+            set { FixedCatVariantValue = (int)value; }
+        }
+
+        public KeyboardThemeKind KeyboardTheme
+        {
+            get { return (KeyboardThemeKind)KeyboardThemeValue; }
+            set { KeyboardThemeValue = (int)value; }
+        }
+
+        public CatAccessoryKind Accessory
+        {
+            get { return (CatAccessoryKind)AccessoryValue; }
+            set { AccessoryValue = (int)value; }
+        }
+
+        public BubbleFilterMode BubbleFilter
+        {
+            get { return (BubbleFilterMode)BubbleFilterValue; }
+            set { BubbleFilterValue = (int)value; }
+        }
+
+        public SoundProfileKind SoundProfile
+        {
+            get { return (SoundProfileKind)SoundProfileValue; }
+            set { SoundProfileValue = (int)value; }
+        }
+
+        public FullscreenBehavior FullscreenBehavior
+        {
+            get { return (FullscreenBehavior)FullscreenBehaviorValue; }
+            set { FullscreenBehaviorValue = (int)value; }
+        }
+
+        public StatsOverlayMode StatsOverlayMode
+        {
+            get { return (StatsOverlayMode)StatsOverlayModeValue; }
+            set { StatsOverlayModeValue = (int)value; }
         }
 
         public AppSettings()
@@ -84,6 +295,26 @@ namespace CatKeyboard.Models
             SoundTyping = true;
             SoundInteract = true;
             SoundVolume = 0.55;
+
+            ApplyV2Defaults();
+        }
+
+        private void ApplyV2Defaults()
+        {
+            V2Initialized = true;
+            DayCatVariant = CatVariant.White;
+            NightCatVariant = CatVariant.Black;
+            FixedCatVariant = CatVariant.White;
+            KeyboardTheme = KeyboardThemeKind.Auto;
+            Accessory = CatAccessoryKind.None;
+            BubbleFilter = BubbleFilterMode.All;
+            SoundProfile = SoundProfileKind.Thock;
+            FullscreenBehavior = FullscreenBehavior.HideAndMute;
+            StatsOverlayMode = StatsOverlayMode.SmartHover;
+            SnapToEdges = true;
+            AltDragWhenLocked = true;
+            RestReminderEnabled = true;
+            RestReminderMinutes = 45;
         }
 
         public static string SettingsFilePath
@@ -124,6 +355,18 @@ namespace CatKeyboard.Models
                                 loaded.SoundTyping = true;
                                 loaded.SoundInteract = true;
                                 loaded.SoundVolume = 0.55;
+                            }
+                            if (!loaded.V2Initialized)
+                            {
+                                loaded.ApplyV2Defaults();
+                                if (loaded.ShiftMode == ShiftMode.ForceWhite)
+                                {
+                                    loaded.FixedCatVariant = CatVariant.White;
+                                }
+                                else if (loaded.ShiftMode == ShiftMode.ForceBlack)
+                                {
+                                    loaded.FixedCatVariant = CatVariant.Black;
+                                }
                             }
                             loaded.Clamp();
                             return loaded;
@@ -188,10 +431,22 @@ namespace CatKeyboard.Models
             if (DayStartMinute < 0 || DayStartMinute > 59) DayStartMinute = 0;
             if (NightStartHour < 0 || NightStartHour > 23) NightStartHour = 18;
             if (NightStartMinute < 0 || NightStartMinute > 59) NightStartMinute = 0;
-            if (ShiftModeValue < 0 || ShiftModeValue > 2) ShiftModeValue = 0;
+            if (ShiftModeValue < 0 || ShiftModeValue > 3) ShiftModeValue = 0;
             if (PrivacyMaskStyleValue < 0 || PrivacyMaskStyleValue > 1) PrivacyMaskStyleValue = 0;
             if (SoundVolume < 0.05) SoundVolume = 0.05;
             if (SoundVolume > 1.0) SoundVolume = 1.0;
+
+            if (DayCatVariantValue < 0 || DayCatVariantValue > 4) DayCatVariantValue = 0;
+            if (NightCatVariantValue < 0 || NightCatVariantValue > 4) NightCatVariantValue = 1;
+            if (FixedCatVariantValue < 0 || FixedCatVariantValue > 4) FixedCatVariantValue = 0;
+            if (KeyboardThemeValue < 0 || KeyboardThemeValue > 5) KeyboardThemeValue = 0;
+            if (AccessoryValue < 0 || AccessoryValue > 4) AccessoryValue = 0;
+            if (BubbleFilterValue < 0 || BubbleFilterValue > 1) BubbleFilterValue = 0;
+            if (SoundProfileValue < 0 || SoundProfileValue > 4) SoundProfileValue = 0;
+            if (FullscreenBehaviorValue < 0 || FullscreenBehaviorValue > 2) FullscreenBehaviorValue = 0;
+            if (StatsOverlayModeValue < 0 || StatsOverlayModeValue > 2) StatsOverlayModeValue = 0;
+            if (RestReminderMinutes < 10) RestReminderMinutes = 10;
+            if (RestReminderMinutes > 180) RestReminderMinutes = 180;
         }
     }
 }

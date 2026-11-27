@@ -12,9 +12,10 @@ namespace CatKeyboard.Visuals
         public Color FurShadow;
         public Color FurRim;
         public Color Outline;
-        public Color MaskCenter;   // Siamese seal-point dark mask (alpha=0 for Blue cat)
+        public Color MaskCenter;
         public Color MaskEdge;
         public Color EarOuter;
+        public Color EarOuterRight;
         public Color InnerEar;
         public Color EyeTop;
         public Color EyeBottom;
@@ -58,9 +59,11 @@ namespace CatKeyboard.Visuals
         public Color BubblePrivacyBorder;
         public Color BubbleInteractBg;
         public Color BubbleInteractBorder;
+        public Color BubbleReminderBg;
+        public Color BubbleReminderBorder;
         public Color AccentSpark;
 
-        // Day: Seal-Point Siamese Cat (暹罗猫)
+        // 1. Seal-Point Siamese Cat (暹罗猫)
         public static readonly ThemePalette DaySiamese = new ThemePalette
         {
             FurLight = Color.FromRgb(252, 246, 236),
@@ -71,6 +74,7 @@ namespace CatKeyboard.Visuals
             MaskCenter = Color.FromArgb(245, 76, 52, 42),
             MaskEdge = Color.FromArgb(0, 118, 86, 68),
             EarOuter = Color.FromRgb(74, 52, 44),
+            EarOuterRight = Color.FromRgb(74, 52, 44),
             InnerEar = Color.FromRgb(216, 152, 150),
             EyeTop = Color.FromRgb(42, 128, 222),
             EyeBottom = Color.FromRgb(126, 212, 255),
@@ -112,10 +116,12 @@ namespace CatKeyboard.Visuals
             BubblePrivacyBorder = Color.FromRgb(128, 110, 150),
             BubbleInteractBg = Color.FromArgb(250, 255, 240, 245),
             BubbleInteractBorder = Color.FromRgb(234, 116, 152),
+            BubbleReminderBg = Color.FromArgb(250, 255, 242, 232),
+            BubbleReminderBorder = Color.FromRgb(204, 120, 92),
             AccentSpark = Color.FromRgb(102, 194, 255)
         };
 
-        // Night: British Shorthair Blue Cat (英短蓝猫)
+        // 2. British Shorthair Blue Cat (英短蓝猫)
         public static readonly ThemePalette NightBlue = new ThemePalette
         {
             FurLight = Color.FromRgb(146, 158, 176),
@@ -126,6 +132,7 @@ namespace CatKeyboard.Visuals
             MaskCenter = Color.FromArgb(0, 0, 0, 0),
             MaskEdge = Color.FromArgb(0, 0, 0, 0),
             EarOuter = Color.FromRgb(106, 116, 136),
+            EarOuterRight = Color.FromRgb(106, 116, 136),
             InnerEar = Color.FromRgb(166, 134, 152),
             EyeTop = Color.FromRgb(236, 142, 34),
             EyeBottom = Color.FromRgb(255, 218, 102),
@@ -167,12 +174,273 @@ namespace CatKeyboard.Visuals
             BubblePrivacyBorder = Color.FromRgb(176, 148, 208),
             BubbleInteractBg = Color.FromArgb(248, 58, 38, 56),
             BubbleInteractBorder = Color.FromRgb(246, 138, 178),
+            BubbleReminderBg = Color.FromArgb(248, 62, 44, 38),
+            BubbleReminderBorder = Color.FromRgb(236, 156, 114),
             AccentSpark = Color.FromRgb(255, 206, 104)
+        };
+
+        // 3. Orange Tabby Cat (大橘猫)
+        public static readonly ThemePalette OrangeTabby = new ThemePalette
+        {
+            FurLight = Color.FromRgb(255, 204, 132),
+            FurBase = Color.FromRgb(242, 166, 86),
+            FurShadow = Color.FromRgb(214, 128, 52),
+            FurRim = Color.FromArgb(140, 255, 242, 216),
+            Outline = Color.FromRgb(88, 48, 24),
+            MaskCenter = Color.FromArgb(0, 0, 0, 0),
+            MaskEdge = Color.FromArgb(0, 0, 0, 0),
+            EarOuter = Color.FromRgb(218, 134, 56),
+            EarOuterRight = Color.FromRgb(218, 134, 56),
+            InnerEar = Color.FromRgb(248, 178, 170),
+            EyeTop = Color.FromRgb(104, 168, 54),
+            EyeBottom = Color.FromRgb(192, 232, 112),
+            EyePupil = Color.FromRgb(30, 24, 18),
+            Blush = Color.FromArgb(128, 255, 130, 136),
+            Nose = Color.FromRgb(226, 116, 118),
+            Mouth = Color.FromRgb(92, 50, 26),
+            Whisker = Color.FromArgb(205, 138, 76, 38),
+            PawTip = Color.FromRgb(255, 244, 226),
+            PawWrist = Color.FromRgb(244, 174, 96),
+            PawPad = Color.FromRgb(240, 146, 152),
+            Collar = Color.FromRgb(94, 176, 128),
+            Charm = Color.FromRgb(255, 216, 98),
+
+            DeskTopLight = Color.FromRgb(254, 240, 216),
+            DeskTopDark = Color.FromRgb(240, 214, 178),
+            DeskFront = Color.FromRgb(212, 178, 136),
+            DeskOutline = Color.FromRgb(96, 62, 38),
+            KeyboardBody = Color.FromRgb(244, 236, 224),
+            KeyboardTray = Color.FromRgb(210, 198, 182),
+            KeyCap = Color.FromRgb(255, 252, 246),
+            KeyCapMod = Color.FromRgb(245, 224, 196),
+            KeyCapLegend = Color.FromRgb(110, 82, 58),
+            KeyCapLit = Color.FromRgb(234, 134, 68),
+            KeyCapLitText = Color.FromRgb(255, 255, 255),
+            MousePad = Color.FromRgb(234, 222, 206),
+            MouseBody = Color.FromRgb(255, 250, 242),
+            MouseLit = Color.FromRgb(234, 134, 68),
+            MouseWheel = Color.FromRgb(94, 176, 128),
+
+            BubbleBg = Color.FromArgb(248, 255, 251, 244),
+            BubbleBorder = Color.FromRgb(108, 66, 38),
+            BubbleText = Color.FromRgb(64, 38, 22),
+            BubbleMouseBg = Color.FromArgb(248, 242, 252, 244),
+            BubbleMouseBorder = Color.FromRgb(78, 158, 108),
+            BubbleShiftBg = Color.FromArgb(250, 255, 242, 208),
+            BubbleShiftBorder = Color.FromRgb(224, 142, 46),
+            BubblePrivacyBg = Color.FromArgb(244, 246, 240, 246),
+            BubblePrivacyBorder = Color.FromRgb(136, 112, 148),
+            BubbleInteractBg = Color.FromArgb(250, 255, 238, 242),
+            BubbleInteractBorder = Color.FromRgb(236, 112, 144),
+            BubbleReminderBg = Color.FromArgb(250, 255, 242, 226),
+            BubbleReminderBorder = Color.FromRgb(208, 118, 76),
+            AccentSpark = Color.FromRgb(255, 174, 78)
+        };
+
+        // 4. Tuxedo Cat (奶牛猫)
+        public static readonly ThemePalette Tuxedo = new ThemePalette
+        {
+            FurLight = Color.FromRgb(66, 70, 84),
+            FurBase = Color.FromRgb(44, 48, 60),
+            FurShadow = Color.FromRgb(28, 30, 40),
+            FurRim = Color.FromArgb(170, 206, 214, 238),
+            Outline = Color.FromRgb(20, 22, 32),
+            MaskCenter = Color.FromArgb(0, 0, 0, 0),
+            MaskEdge = Color.FromArgb(0, 0, 0, 0),
+            EarOuter = Color.FromRgb(40, 44, 56),
+            EarOuterRight = Color.FromRgb(40, 44, 56),
+            InnerEar = Color.FromRgb(222, 158, 174),
+            EyeTop = Color.FromRgb(42, 182, 118),
+            EyeBottom = Color.FromRgb(134, 240, 174),
+            EyePupil = Color.FromRgb(16, 22, 20),
+            Blush = Color.FromArgb(118, 255, 134, 166),
+            Nose = Color.FromRgb(236, 146, 162),
+            Mouth = Color.FromRgb(54, 58, 72),
+            Whisker = Color.FromArgb(220, 232, 236, 246),
+            PawTip = Color.FromRgb(250, 251, 255),
+            PawWrist = Color.FromRgb(46, 50, 62),
+            PawPad = Color.FromRgb(232, 150, 168),
+            Collar = Color.FromRgb(216, 94, 88),
+            Charm = Color.FromRgb(255, 218, 112),
+
+            DeskTopLight = Color.FromRgb(50, 54, 68),
+            DeskTopDark = Color.FromRgb(36, 39, 52),
+            DeskFront = Color.FromRgb(24, 26, 36),
+            DeskOutline = Color.FromRgb(146, 154, 184),
+            KeyboardBody = Color.FromRgb(34, 37, 48),
+            KeyboardTray = Color.FromRgb(20, 22, 32),
+            KeyCap = Color.FromRgb(58, 62, 78),
+            KeyCapMod = Color.FromRgb(46, 50, 64),
+            KeyCapLegend = Color.FromRgb(206, 212, 228),
+            KeyCapLit = Color.FromRgb(82, 218, 154),
+            KeyCapLitText = Color.FromRgb(18, 28, 24),
+            MousePad = Color.FromRgb(32, 35, 46),
+            MouseBody = Color.FromRgb(56, 60, 76),
+            MouseLit = Color.FromRgb(82, 218, 154),
+            MouseWheel = Color.FromRgb(236, 128, 118),
+
+            BubbleBg = Color.FromArgb(244, 30, 33, 44),
+            BubbleBorder = Color.FromRgb(150, 160, 192),
+            BubbleText = Color.FromRgb(246, 248, 255),
+            BubbleMouseBg = Color.FromArgb(244, 28, 46, 44),
+            BubbleMouseBorder = Color.FromRgb(86, 214, 156),
+            BubbleShiftBg = Color.FromArgb(248, 44, 40, 62),
+            BubbleShiftBorder = Color.FromRgb(255, 212, 108),
+            BubblePrivacyBg = Color.FromArgb(244, 42, 36, 54),
+            BubblePrivacyBorder = Color.FromRgb(176, 148, 208),
+            BubbleInteractBg = Color.FromArgb(248, 58, 36, 52),
+            BubbleInteractBorder = Color.FromRgb(246, 138, 178),
+            BubbleReminderBg = Color.FromArgb(248, 58, 40, 36),
+            BubbleReminderBorder = Color.FromRgb(234, 146, 108),
+            AccentSpark = Color.FromRgb(98, 232, 168)
+        };
+
+        // 5. Calico Cat (三花猫)
+        public static readonly ThemePalette Calico = new ThemePalette
+        {
+            FurLight = Color.FromRgb(255, 251, 244),
+            FurBase = Color.FromRgb(248, 241, 230),
+            FurShadow = Color.FromRgb(226, 214, 198),
+            FurRim = Color.FromArgb(140, 255, 255, 255),
+            Outline = Color.FromRgb(68, 50, 42),
+            MaskCenter = Color.FromArgb(0, 0, 0, 0),
+            MaskEdge = Color.FromArgb(0, 0, 0, 0),
+            EarOuter = Color.FromRgb(228, 138, 66),
+            EarOuterRight = Color.FromRgb(78, 54, 44),
+            InnerEar = Color.FromRgb(240, 172, 174),
+            EyeTop = Color.FromRgb(198, 132, 36),
+            EyeBottom = Color.FromRgb(252, 214, 104),
+            EyePupil = Color.FromRgb(28, 22, 20),
+            Blush = Color.FromArgb(130, 255, 138, 162),
+            Nose = Color.FromRgb(232, 138, 148),
+            Mouth = Color.FromRgb(82, 58, 48),
+            Whisker = Color.FromArgb(195, 128, 104, 88),
+            PawTip = Color.FromRgb(254, 250, 244),
+            PawWrist = Color.FromRgb(244, 234, 220),
+            PawPad = Color.FromRgb(238, 148, 164),
+            Collar = Color.FromRgb(204, 120, 92),
+            Charm = Color.FromRgb(255, 216, 104),
+
+            DeskTopLight = Color.FromRgb(252, 244, 232),
+            DeskTopDark = Color.FromRgb(238, 224, 204),
+            DeskFront = Color.FromRgb(210, 192, 168),
+            DeskOutline = Color.FromRgb(84, 62, 52),
+            KeyboardBody = Color.FromRgb(242, 236, 232),
+            KeyboardTray = Color.FromRgb(206, 198, 194),
+            KeyCap = Color.FromRgb(255, 254, 252),
+            KeyCapMod = Color.FromRgb(244, 228, 220),
+            KeyCapLegend = Color.FromRgb(104, 88, 82),
+            KeyCapLit = Color.FromRgb(216, 122, 92),
+            KeyCapLitText = Color.FromRgb(255, 255, 255),
+            MousePad = Color.FromRgb(236, 224, 218),
+            MouseBody = Color.FromRgb(255, 252, 248),
+            MouseLit = Color.FromRgb(216, 122, 92),
+            MouseWheel = Color.FromRgb(240, 168, 86),
+
+            BubbleBg = Color.FromArgb(248, 255, 252, 248),
+            BubbleBorder = Color.FromRgb(86, 62, 52),
+            BubbleText = Color.FromRgb(54, 38, 32),
+            BubbleMouseBg = Color.FromArgb(246, 255, 244, 238),
+            BubbleMouseBorder = Color.FromRgb(204, 120, 92),
+            BubbleShiftBg = Color.FromArgb(250, 255, 244, 214),
+            BubbleShiftBorder = Color.FromRgb(220, 148, 48),
+            BubblePrivacyBg = Color.FromArgb(244, 244, 240, 248),
+            BubblePrivacyBorder = Color.FromRgb(128, 110, 150),
+            BubbleInteractBg = Color.FromArgb(250, 255, 238, 244),
+            BubbleInteractBorder = Color.FromRgb(234, 116, 152),
+            BubbleReminderBg = Color.FromArgb(250, 255, 242, 230),
+            BubbleReminderBorder = Color.FromRgb(204, 120, 92),
+            AccentSpark = Color.FromRgb(238, 148, 102)
         };
 
         public static ThemePalette ForVariant(CatVariant variant)
         {
-            return variant == CatVariant.Black ? NightBlue : DaySiamese;
+            switch (variant)
+            {
+                case CatVariant.Black: return NightBlue;
+                case CatVariant.Orange: return OrangeTabby;
+                case CatVariant.Tuxedo: return Tuxedo;
+                case CatVariant.Calico: return Calico;
+                default: return DaySiamese;
+            }
+        }
+
+        public static ThemePalette ApplyKeyboardTheme(ThemePalette p, KeyboardThemeKind kbTheme)
+        {
+            switch (kbTheme)
+            {
+                case KeyboardThemeKind.WarmCream:
+                    p.KeyboardBody = Color.FromRgb(238, 234, 226);
+                    p.KeyboardTray = Color.FromRgb(204, 198, 188);
+                    p.KeyCap = Color.FromRgb(255, 253, 249);
+                    p.KeyCapMod = Color.FromRgb(236, 228, 218);
+                    p.KeyCapLegend = Color.FromRgb(94, 86, 78);
+                    p.KeyCapLit = Color.FromRgb(204, 120, 92);
+                    p.KeyCapLitText = Color.FromRgb(255, 255, 255);
+                    p.MouseBody = Color.FromRgb(255, 253, 249);
+                    p.MouseLit = Color.FromRgb(204, 120, 92);
+                    p.MousePad = Color.FromRgb(228, 220, 210);
+                    p.AccentSpark = Color.FromRgb(226, 142, 108);
+                    break;
+                case KeyboardThemeKind.NightAmber:
+                    p.KeyboardBody = Color.FromRgb(34, 34, 42);
+                    p.KeyboardTray = Color.FromRgb(20, 20, 26);
+                    p.KeyCap = Color.FromRgb(56, 58, 70);
+                    p.KeyCapMod = Color.FromRgb(44, 46, 58);
+                    p.KeyCapLegend = Color.FromRgb(206, 206, 216);
+                    p.KeyCapLit = Color.FromRgb(242, 176, 72);
+                    p.KeyCapLitText = Color.FromRgb(28, 22, 14);
+                    p.MouseBody = Color.FromRgb(52, 54, 66);
+                    p.MouseLit = Color.FromRgb(242, 176, 72);
+                    p.MousePad = Color.FromRgb(36, 36, 46);
+                    p.AccentSpark = Color.FromRgb(255, 202, 104);
+                    break;
+                case KeyboardThemeKind.SakuraPink:
+                    p.KeyboardBody = Color.FromRgb(248, 226, 234);
+                    p.KeyboardTray = Color.FromRgb(224, 192, 204);
+                    p.KeyCap = Color.FromRgb(255, 248, 251);
+                    p.KeyCapMod = Color.FromRgb(246, 206, 220);
+                    p.KeyCapLegend = Color.FromRgb(128, 76, 96);
+                    p.KeyCapLit = Color.FromRgb(236, 108, 148);
+                    p.KeyCapLitText = Color.FromRgb(255, 255, 255);
+                    p.MouseBody = Color.FromRgb(255, 246, 250);
+                    p.MouseLit = Color.FromRgb(236, 108, 148);
+                    p.MousePad = Color.FromRgb(242, 214, 226);
+                    p.AccentSpark = Color.FromRgb(255, 134, 174);
+                    break;
+                case KeyboardThemeKind.MatchaGreen:
+                    p.KeyboardBody = Color.FromRgb(218, 232, 216);
+                    p.KeyboardTray = Color.FromRgb(182, 202, 180);
+                    p.KeyCap = Color.FromRgb(250, 252, 246);
+                    p.KeyCapMod = Color.FromRgb(198, 220, 194);
+                    p.KeyCapLegend = Color.FromRgb(64, 92, 68);
+                    p.KeyCapLit = Color.FromRgb(92, 176, 128);
+                    p.KeyCapLitText = Color.FromRgb(255, 255, 255);
+                    p.MouseBody = Color.FromRgb(248, 252, 246);
+                    p.MouseLit = Color.FromRgb(92, 176, 128);
+                    p.MousePad = Color.FromRgb(208, 224, 204);
+                    p.AccentSpark = Color.FromRgb(112, 204, 148);
+                    break;
+                case KeyboardThemeKind.CyberDark:
+                    p.KeyboardBody = Color.FromRgb(24, 28, 40);
+                    p.KeyboardTray = Color.FromRgb(14, 16, 26);
+                    p.KeyCap = Color.FromRgb(40, 46, 66);
+                    p.KeyCapMod = Color.FromRgb(30, 36, 54);
+                    p.KeyCapLegend = Color.FromRgb(142, 220, 232);
+                    p.KeyCapLit = Color.FromRgb(62, 224, 214);
+                    p.KeyCapLitText = Color.FromRgb(14, 24, 30);
+                    p.MouseBody = Color.FromRgb(38, 44, 62);
+                    p.MouseLit = Color.FromRgb(62, 224, 214);
+                    p.MousePad = Color.FromRgb(26, 30, 44);
+                    p.AccentSpark = Color.FromRgb(84, 240, 230);
+                    break;
+            }
+            return p;
+        }
+
+        public static ThemePalette ForVariantAndKeyboard(CatVariant variant, KeyboardThemeKind kbTheme)
+        {
+            return ApplyKeyboardTheme(ForVariant(variant), kbTheme);
         }
 
         public static ThemePalette Lerp(ThemePalette a, ThemePalette b, double t)
@@ -189,6 +457,7 @@ namespace CatKeyboard.Visuals
                 MaskCenter = LerpColor(a.MaskCenter, b.MaskCenter, t),
                 MaskEdge = LerpColor(a.MaskEdge, b.MaskEdge, t),
                 EarOuter = LerpColor(a.EarOuter, b.EarOuter, t),
+                EarOuterRight = LerpColor(a.EarOuterRight, b.EarOuterRight, t),
                 InnerEar = LerpColor(a.InnerEar, b.InnerEar, t),
                 EyeTop = LerpColor(a.EyeTop, b.EyeTop, t),
                 EyeBottom = LerpColor(a.EyeBottom, b.EyeBottom, t),
@@ -230,6 +499,8 @@ namespace CatKeyboard.Visuals
                 BubblePrivacyBorder = LerpColor(a.BubblePrivacyBorder, b.BubblePrivacyBorder, t),
                 BubbleInteractBg = LerpColor(a.BubbleInteractBg, b.BubbleInteractBg, t),
                 BubbleInteractBorder = LerpColor(a.BubbleInteractBorder, b.BubbleInteractBorder, t),
+                BubbleReminderBg = LerpColor(a.BubbleReminderBg, b.BubbleReminderBg, t),
+                BubbleReminderBorder = LerpColor(a.BubbleReminderBorder, b.BubbleReminderBorder, t),
                 AccentSpark = LerpColor(a.AccentSpark, b.AccentSpark, t)
             };
         }
