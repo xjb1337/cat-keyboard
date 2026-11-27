@@ -1,0 +1,72 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Universal macOS CatKeyboard.app
+        run: |
+          chmod +x macos/build_macos.sh
+          ./macos/build_macos.sh
+          file dist/CatKeyboard.app/Contents/MacOS/CatKeyboard
+          ls -lh dist/CatKeyboard-macOS.zip
+
+      - name: Verify macOS settings persistence & version logic
+        run: |
+          mkdir -p /tmp/ck_verify
+          cat > /tmp/ck_verify/main.swift << 'EOF'
+          import Foundation
+          var s = AppSettings()
+          s.scale = 1.45
+          s.windowX = 320
+          s.windowY = 180
+          s.nightCatVariant = .tuxedo
+          s.accessory = .miniCrown
+          s.soundProfile = .pawSoft
+          s.manualPrivacy = true
+          s.lastSettingsTab = 4
+          s.save()
+
+          let loaded = AppSettings.load()
+          precondition(abs(loaded.scale - 1.45) < 0.001, "Scale mismatch")
+          precondition(loaded.nightCatVariant == .tuxedo, "Breed mismatch")
+          precondition(loaded.accessory == .miniCrown, "Accessory mismatch")
+          precondition(loaded.soundProfile == .pawSoft, "SoundProfile mismatch")
+          precondition(loaded.manualPrivacy == true, "ManualPrivacy mismatch")
+          precondition(loaded.lastSettingsTab == 4, "LastSettingsTab mismatch")
+
+          precondition(UpdateService.normalizeVersion("v2.1.0-beta.1") == "2.1.0", "NormalizeVersion failed")
+          precondition(UpdateService.compareVersions("v2.1.0", "2.0.9") > 0, "CompareVersions > failed")
+          precondition(UpdateService.compareVersions("2.1.0", "v2.1.0") == 0, "CompareVersions == failed")
+          print("macOS logic verification passed!")
+          EOF
+          swiftc -swift-version 5 macos/Sources/AppInfo.swift macos/Sources/Models.swift macos/Sources/UpdateService.swift /tmp/ck_verify/main.swift -framework AppKit -o /tmp/ck_verify/verify_macos
+          /tmp/ck_verify/verify_macos
+
+      - name: Upload CatKeyboard-macOS.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatKeyboard-macOS
+          path: dist/CatKeyboard-macOS.zip
+
+      - name: Attach CatKeyboard-macOS.zip to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/CatKeyboard-macOS.zip --clobber
+          fi

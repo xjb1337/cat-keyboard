@@ -1,0 +1,184 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Carbon.HIToolbox
+
+enum MacMouseButton {
+    case left
+    case right
+    case middle
+}
+
+final class GlobalInputMonitor {
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var mouseMoveMonitor: Any?
+
+    var onKeyDown: ((Int, CGEventFlags) -> Void)?
+    var onKeyUp: ((Int) -> Void)?
+    var onMouseDown: ((MacMouseButton) -> Void)?
+    var onMouseUp: ((MacMouseButton) -> Void)?
+    var onMouseMove: ((Double, Double) -> Void)?
+    var onMouseScroll: ((Int) -> Void)?
+    var onTogglePrivacyHotkey: (() -> Void)?
+    var onToggleLockHotkey: (() -> Void)?
+
+    private(set) var isAccessibilityTrusted: Bool = false
+
+    static func checkAccessibility(prompt: Bool) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let opts = [key: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
+    func start(promptIfNeeded: Bool = false) {
+        stop()
+        isAccessibilityTrusted = GlobalInputMonitor.checkAccessibility(prompt: promptIfNeeded)
+
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.leftMouseUp.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseUp.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseUp.rawValue) |
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+            let monitor = Unmanaged<GlobalInputMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+            monitor.handleCGEvent(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: refcon
+        ) {
+            self.eventTap = tap
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            self.runLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            isAccessibilityTrusted = true
+        } else {
+            // Fallback lightweight mouse-move observer when Accessibility permission is not yet granted
+            mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                self?.emitNormalizedMouseFromAppKit()
+            }
+        }
+    }
+
+    func stop() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        if let mon = mouseMoveMonitor {
+            NSEvent.removeMonitor(mon)
+            mouseMoveMonitor = nil
+        }
+    }
+
+    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return
+        }
+
+        switch type {
+        case .keyDown:
+            let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let isCtrlOpt = flags.contains(.maskControl) && flags.contains(.maskAlternate)
+            if isCtrlOpt && keyCode == kVK_ANSI_P {
+                DispatchQueue.main.async { [weak self] in self?.onTogglePrivacyHotkey?() }
+                return
+            }
+            if isCtrlOpt && keyCode == kVK_ANSI_L {
+                DispatchQueue.main.async { [weak self] in self?.onToggleLockHotkey?() }
+                return
+            }
+            DispatchQueue.main.async { [weak self] in self?.onKeyDown?(keyCode, flags) }
+
+        case .keyUp:
+            let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            DispatchQueue.main.async { [weak self] in self?.onKeyUp?(keyCode) }
+
+        case .flagsChanged:
+            let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let isPressed: Bool
+            switch keyCode {
+            case kVK_Shift, kVK_RightShift: isPressed = flags.contains(.maskShift)
+            case kVK_Control, kVK_RightControl: isPressed = flags.contains(.maskControl)
+            case kVK_Option, kVK_RightOption: isPressed = flags.contains(.maskAlternate)
+            case kVK_Command, kVK_RightCommand: isPressed = flags.contains(.maskCommand)
+            case kVK_CapsLock: isPressed = flags.contains(.maskAlphaShift)
+            default: isPressed = false
+            }
+            DispatchQueue.main.async { [weak self] in
+                if isPressed {
+                    self?.onKeyDown?(keyCode, flags)
+                } else {
+                    self?.onKeyUp?(keyCode)
+                }
+            }
+
+        case .leftMouseDown:
+            DispatchQueue.main.async { [weak self] in self?.onMouseDown?(.left) }
+        case .leftMouseUp:
+            DispatchQueue.main.async { [weak self] in self?.onMouseUp?(.left) }
+        case .rightMouseDown:
+            DispatchQueue.main.async { [weak self] in self?.onMouseDown?(.right) }
+        case .rightMouseUp:
+            DispatchQueue.main.async { [weak self] in self?.onMouseUp?(.right) }
+        case .otherMouseDown:
+            DispatchQueue.main.async { [weak self] in self?.onMouseDown?(.middle) }
+        case .otherMouseUp:
+            DispatchQueue.main.async { [weak self] in self?.onMouseUp?(.middle) }
+        case .mouseMoved, .leftMouseDragged:
+            let loc = event.location
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let nx = bounds.width > 1 ? max(-1.0, min(1.0, (Double(loc.x - bounds.minX) / Double(bounds.width)) * 2.0 - 1.0)) : 0.0
+            let ny = bounds.height > 1 ? max(-1.0, min(1.0, (Double(loc.y - bounds.minY) / Double(bounds.height)) * 2.0 - 1.0)) : 0.0
+            DispatchQueue.main.async { [weak self] in self?.onMouseMove?(nx, ny) }
+        case .scrollWheel:
+            let delta = Int(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+            if delta != 0 {
+                DispatchQueue.main.async { [weak self] in self?.onMouseScroll?(delta) }
+            }
+        default:
+            break
+        }
+    }
+
+    private func emitNormalizedMouseFromAppKit() {
+        let loc = NSEvent.mouseLocation
+        guard let screen = NSScreen.main else { return }
+        let frame = screen.frame
+        let nx = frame.width > 1 ? max(-1.0, min(1.0, (Double(loc.x - frame.minX) / Double(frame.width)) * 2.0 - 1.0)) : 0.0
+        let ny = frame.height > 1 ? max(-1.0, min(1.0, 1.0 - (Double(loc.y - frame.minY) / Double(frame.height)) * 2.0)) : 0.0
+        onMouseMove?(nx, ny)
+    }
+
+    deinit {
+        stop()
+    }
+}

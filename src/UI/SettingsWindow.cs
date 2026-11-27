@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -24,6 +26,7 @@ namespace CatKeyboard.UI
         private readonly Action _onResetPosition;
         private readonly Action _onPreviewSound;
         private readonly Action<SoundProfileKind> _onPreviewSoundProfile;
+        private readonly Action _onRequestAppExit;
         private readonly bool _privacyHotkeyAvailable;
         private readonly bool _lockHotkeyAvailable;
 
@@ -89,11 +92,21 @@ namespace CatKeyboard.UI
         private readonly List<Border> _restMinutePills = new List<Border>();
         private static readonly int[] RestMinuteChoices = new int[] { 25, 45, 60, 90 };
 
-        // Tab 5: Window & System
+        // Tab 5: Window & System & Updates
         private CheckBox _snapEdgesToggle;
         private CheckBox _lockToggle;
         private CheckBox _altDragToggle;
         private CheckBox _autoStartToggle;
+        private CheckBox _autoUpdateToggle;
+        private TextBlock _updateStatusText;
+        private TextBlock _updateNotesText;
+        private Button _checkUpdateBtn;
+        private Button _installUpdateBtn;
+        private Button _openReleaseBtn;
+        private StackPanel _updateActionPanel;
+        private UpdateReleaseInfo _cachedRelease;
+        private bool _isCheckingUpdate;
+        private bool _isDownloadingUpdate;
 
         private DispatcherTimer _statsRefreshTimer;
 
@@ -107,7 +120,10 @@ namespace CatKeyboard.UI
             Action onPreviewSound,
             Action<SoundProfileKind> onPreviewSoundProfile,
             bool privacyHotkeyAvailable,
-            bool lockHotkeyAvailable)
+            bool lockHotkeyAvailable,
+            Action onRequestAppExit = null,
+            UpdateReleaseInfo initialRelease = null,
+            int initialTabIndex = -1)
         {
             _settings = settings;
             _stats = stats;
@@ -117,8 +133,10 @@ namespace CatKeyboard.UI
             _onResetPosition = onResetPosition;
             _onPreviewSound = onPreviewSound;
             _onPreviewSoundProfile = onPreviewSoundProfile;
+            _onRequestAppExit = onRequestAppExit;
             _privacyHotkeyAvailable = privacyHotkeyAvailable;
             _lockHotkeyAvailable = lockHotkeyAvailable;
+            _cachedRelease = initialRelease;
 
             Title = "猫猫敲键盘 · 设置";
             Width = 728;
@@ -137,7 +155,15 @@ namespace CatKeyboard.UI
             BuildLayout();
             RefreshFromSettings();
             SyncActiveCat(_activeCat);
-            SelectTab(0);
+            if (_cachedRelease != null)
+            {
+                ApplyUpdateInfoToUi(_cachedRelease);
+            }
+
+            int startTab = (initialTabIndex >= 0 && initialTabIndex <= 5)
+                ? initialTabIndex
+                : _settings.LastSettingsTab;
+            SelectTab(startTab, false);
 
             _statsRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.0) };
             _statsRefreshTimer.Tick += delegate
@@ -149,9 +175,25 @@ namespace CatKeyboard.UI
             Closed += delegate
             {
                 if (_statsRefreshTimer != null) _statsRefreshTimer.Stop();
+                _settings.Save();
             };
             SourceInitialized += delegate { UpdateWorkArea(); };
             LocationChanged += delegate { UpdateWorkArea(); };
+        }
+
+        public void OpenUpdateTabAndCheck()
+        {
+            SelectTab(5, true);
+            if (_cachedRelease == null || !_cachedRelease.HasUpdate)
+            {
+                StartCheckForUpdates();
+            }
+        }
+
+        public void SetUpdateReleaseInfo(UpdateReleaseInfo release)
+        {
+            _cachedRelease = release;
+            ApplyUpdateInfoToUi(release);
         }
 
         private void UpdateWorkArea()
@@ -372,7 +414,18 @@ namespace CatKeyboard.UI
 
         private void SelectTab(int index)
         {
+            SelectTab(index, true);
+        }
+
+        private void SelectTab(int index, bool persistTab)
+        {
+            if (index < 0 || index > 5) index = 0;
             _activeTabIndex = index;
+            if (persistTab && !_initializing && _settings.LastSettingsTab != index)
+            {
+                _settings.LastSettingsTab = index;
+                _settings.Save();
+            }
             string[] headers = new string[]
             {
                 "猫咪排班",
@@ -918,7 +971,7 @@ namespace CatKeyboard.UI
             }
         }
 
-        // ---------------- TAB 5: Window & System ----------------
+        // ---------------- TAB 5: Window & System & Updates ----------------
         private UIElement BuildSystemPage()
         {
             StackPanel stack = new StackPanel();
@@ -931,22 +984,257 @@ namespace CatKeyboard.UI
             winContent.Children.Add(MakeSettingRow("锁定穿透快捷键", MakeKeyChip(_lockHotkeyAvailable ? "Ctrl + Alt + L" : "不可用")));
             stack.Children.Add(MakeCard(winContent));
 
+            // GitHub Online Update card
+            StackPanel updContent = new StackPanel();
+            updContent.Children.Add(MakeCardTitle("在线更新 · GitHub"));
+            DockPanel verRow = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 4, 0, 6) };
+            StackPanel verLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock verLabel = new TextBlock
+            {
+                Text = "当前版本 v" + AppInfo.Version,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            verLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextInk");
+            _updateStatusText = new TextBlock
+            {
+                Text = " · 未检查",
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0)
+            };
+            _updateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            verLeft.Children.Add(verLabel);
+            verLeft.Children.Add(_updateStatusText);
+            DockPanel.SetDock(verLeft, Dock.Left);
+
+            _checkUpdateBtn = CreateStyledButton("检查更新", false);
+            _checkUpdateBtn.Height = 28;
+            _checkUpdateBtn.FontSize = 12;
+            _checkUpdateBtn.Padding = new Thickness(12, 0, 12, 0);
+            _checkUpdateBtn.Click += delegate { StartCheckForUpdates(); };
+            DockPanel.SetDock(_checkUpdateBtn, Dock.Right);
+
+            verRow.Children.Add(verLeft);
+            verRow.Children.Add(_checkUpdateBtn);
+            updContent.Children.Add(verRow);
+
+            _autoUpdateToggle = MakeToggleRow(updContent, "启动时自动检查更新");
+
+            _updateActionPanel = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 6, 0, 0) };
+            _updateActionPanel.Children.Add(MakeDivider());
+            _updateNotesText = new TextBlock
+            {
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                MaxHeight = 68,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            _updateNotesText.SetResourceReference(TextBlock.ForegroundProperty, "TextBody");
+            _updateActionPanel.Children.Add(_updateNotesText);
+
+            StackPanel updBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            _installUpdateBtn = CreateStyledButton("下载并重启更新", true);
+            _installUpdateBtn.Height = 32;
+            _installUpdateBtn.FontSize = 12.5;
+            _installUpdateBtn.Padding = new Thickness(14, 0, 14, 0);
+            _installUpdateBtn.Margin = new Thickness(0, 0, 8, 0);
+            _installUpdateBtn.Click += delegate { StartDownloadAndInstallUpdate(); };
+
+            _openReleaseBtn = CreateStyledButton("GitHub 发布页", false);
+            _openReleaseBtn.Height = 32;
+            _openReleaseBtn.FontSize = 12.5;
+            _openReleaseBtn.Padding = new Thickness(12, 0, 12, 0);
+            _openReleaseBtn.Click += delegate
+            {
+                string url = (_cachedRelease != null && !string.IsNullOrEmpty(_cachedRelease.HtmlUrl))
+                    ? _cachedRelease.HtmlUrl
+                    : AppInfo.ReleasesPageUrl;
+                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+            };
+            updBtns.Children.Add(_installUpdateBtn);
+            updBtns.Children.Add(_openReleaseBtn);
+            _updateActionPanel.Children.Add(updBtns);
+            updContent.Children.Add(_updateActionPanel);
+            stack.Children.Add(MakeCard(updContent));
+
+            // System & Persisted Config card
             StackPanel sysContent = new StackPanel();
-            sysContent.Children.Add(MakeCardTitle("系统"));
+            sysContent.Children.Add(MakeCardTitle(AppSettings.IsPortableMode ? "系统与配置 · 便携模式" : "系统与配置 · 自动记住设置"));
             _autoStartToggle = MakeToggleRow(sysContent, "开机自动启动");
-            Button resetPosBtn = CreateStyledButton("重置挂件到右下角", false);
-            resetPosBtn.Height = 32;
-            resetPosBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            resetPosBtn.Padding = new Thickness(14, 0, 14, 0);
-            resetPosBtn.Margin = new Thickness(0, 6, 0, 2);
+
+            WrapPanel sysActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 2) };
+            Button resetPosBtn = CreateStyledButton("重置挂件位置", false);
+            resetPosBtn.Height = 30;
+            resetPosBtn.FontSize = 12;
+            resetPosBtn.Padding = new Thickness(12, 0, 12, 0);
+            resetPosBtn.Margin = new Thickness(0, 0, 8, 4);
             resetPosBtn.Click += delegate
             {
                 if (_onResetPosition != null) _onResetPosition();
             };
-            sysContent.Children.Add(resetPosBtn);
+
+            Button openConfigBtn = CreateStyledButton("打开配置目录", false);
+            openConfigBtn.Height = 30;
+            openConfigBtn.FontSize = 12;
+            openConfigBtn.Padding = new Thickness(12, 0, 12, 0);
+            openConfigBtn.Margin = new Thickness(0, 0, 8, 4);
+            openConfigBtn.Click += delegate
+            {
+                try
+                {
+                    _settings.Save();
+                    string dir = AppSettings.SettingsDirectory;
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    {
+                        Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true });
+                    }
+                }
+                catch { }
+            };
+
+            Button resetAllBtn = CreateStyledButton("恢复默认设置", false);
+            resetAllBtn.Height = 30;
+            resetAllBtn.FontSize = 12;
+            resetAllBtn.Padding = new Thickness(12, 0, 12, 0);
+            resetAllBtn.Margin = new Thickness(0, 0, 0, 4);
+            resetAllBtn.Click += delegate
+            {
+                MessageBoxResult r = MessageBox.Show(
+                    this,
+                    "将所有外观、音效与交互选项恢复为默认值（保留当前窗口位置）？",
+                    Title,
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (r == MessageBoxResult.Yes)
+                {
+                    _settings.ResetToDefaults(true);
+                    _settings.Save();
+                    RefreshFromSettings();
+                    if (_onSettingsChanged != null) _onSettingsChanged();
+                }
+            };
+
+            sysActions.Children.Add(resetPosBtn);
+            sysActions.Children.Add(openConfigBtn);
+            sysActions.Children.Add(resetAllBtn);
+            sysContent.Children.Add(sysActions);
             stack.Children.Add(MakeCard(sysContent));
 
             return stack;
+        }
+
+        private void StartCheckForUpdates()
+        {
+            if (_isCheckingUpdate || _isDownloadingUpdate) return;
+            _isCheckingUpdate = true;
+            if (_checkUpdateBtn != null)
+            {
+                _checkUpdateBtn.IsEnabled = false;
+                _checkUpdateBtn.Content = "检查中...";
+            }
+            if (_updateStatusText != null)
+            {
+                _updateStatusText.Text = " · 正在连接 GitHub...";
+            }
+
+            UpdateService.CheckForUpdatesAsync(delegate(UpdateReleaseInfo info)
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isCheckingUpdate = false;
+                    if (_checkUpdateBtn != null)
+                    {
+                        _checkUpdateBtn.IsEnabled = true;
+                        _checkUpdateBtn.Content = "检查更新";
+                    }
+                    _cachedRelease = info;
+                    ApplyUpdateInfoToUi(info);
+                }));
+            });
+        }
+
+        private void ApplyUpdateInfoToUi(UpdateReleaseInfo info)
+        {
+            if (_updateStatusText == null || _updateActionPanel == null || info == null) return;
+            if (!string.IsNullOrEmpty(info.ErrorMessage))
+            {
+                _updateStatusText.Text = " · " + info.ErrorMessage;
+                _updateActionPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
+            if (info.HasUpdate)
+            {
+                _updateStatusText.Text = " · 发现新版本 v" + info.Version;
+                string summary = string.IsNullOrEmpty(info.ReleaseNotes)
+                    ? "GitHub 已发布 v" + info.Version + "，点击下方按钮即可自动更新。"
+                    : info.ReleaseNotes.Replace("\r\n", " ").Replace("\n", " ").Trim();
+                if (summary.Length > 150) summary = summary.Substring(0, 150) + "...";
+                _updateNotesText.Text = summary;
+                _installUpdateBtn.IsEnabled = !string.IsNullOrEmpty(info.DownloadUrl);
+                _installUpdateBtn.Content = string.IsNullOrEmpty(info.DownloadUrl) ? "请前往发布页下载" : "下载并重启更新";
+                _updateActionPanel.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _updateStatusText.Text = " · 已是最新版本";
+                _updateActionPanel.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void StartDownloadAndInstallUpdate()
+        {
+            if (_isDownloadingUpdate || _cachedRelease == null || string.IsNullOrEmpty(_cachedRelease.DownloadUrl)) return;
+            _isDownloadingUpdate = true;
+            _installUpdateBtn.IsEnabled = false;
+            _checkUpdateBtn.IsEnabled = false;
+            _installUpdateBtn.Content = "下载中 0%";
+            _updateStatusText.Text = " · 正在从 GitHub 下载 v" + _cachedRelease.Version + "...";
+
+            UpdateService.DownloadAndStageUpdateAsync(
+                _cachedRelease,
+                delegate(int pct)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_installUpdateBtn != null) _installUpdateBtn.Content = "下载中 " + pct + "%";
+                    }));
+                },
+                delegate(string stagedPath, string error)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        _isDownloadingUpdate = false;
+                        if (_checkUpdateBtn != null) _checkUpdateBtn.IsEnabled = true;
+
+                        if (!string.IsNullOrEmpty(error) || string.IsNullOrEmpty(stagedPath))
+                        {
+                            _installUpdateBtn.IsEnabled = true;
+                            _installUpdateBtn.Content = "重试下载";
+                            _updateStatusText.Text = " · 下载失败：" + (error ?? "未知错误");
+                            return;
+                        }
+
+                        _settings.Save();
+                        string launchError;
+                        if (!UpdateService.LaunchSelfReplaceAndRestart(stagedPath, out launchError))
+                        {
+                            _installUpdateBtn.IsEnabled = true;
+                            _installUpdateBtn.Content = "下载并重启更新";
+                            _updateStatusText.Text = " · " + launchError;
+                            MessageBox.Show(this, launchError, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                            return;
+                        }
+
+                        _updateStatusText.Text = " · 正在重启应用完成更新...";
+                        if (_onRequestAppExit != null)
+                        {
+                            _onRequestAppExit();
+                        }
+                    }));
+                });
         }
 
         // ---------------- UI Helper Factories ----------------
@@ -1250,6 +1538,7 @@ namespace CatKeyboard.UI
             _lockToggle.IsChecked = _settings.IsLockedClickThrough;
             _altDragToggle.IsChecked = _settings.AltDragWhenLocked;
             _autoStartToggle.IsChecked = _settings.AutoStart;
+            if (_autoUpdateToggle != null) _autoUpdateToggle.IsChecked = _settings.AutoCheckUpdates;
 
             UpdateSliderLabels();
             UpdateAllSelectionVisuals();
@@ -1390,6 +1679,7 @@ namespace CatKeyboard.UI
             _settings.SnapToEdges = _snapEdgesToggle.IsChecked == true;
             _settings.IsLockedClickThrough = _lockToggle.IsChecked == true;
             _settings.AltDragWhenLocked = _altDragToggle.IsChecked == true;
+            if (_autoUpdateToggle != null) _settings.AutoCheckUpdates = _autoUpdateToggle.IsChecked == true;
 
             bool autoStart = _autoStartToggle.IsChecked == true;
             if (_settings.AutoStart != autoStart)

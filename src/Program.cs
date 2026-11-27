@@ -10,10 +10,34 @@ namespace CatKeyboard
         private static Mutex _singleInstanceMutex;
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
-            bool createdNew;
-            _singleInstanceMutex = new Mutex(true, "Global\\CatKeyboardDesktopPet_SingleInstance", out createdNew);
+            bool isRelaunch = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--relaunch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isRelaunch = true;
+                        break;
+                    }
+                }
+            }
+
+            bool createdNew = false;
+            int maxAttempts = isRelaunch ? 25 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                _singleInstanceMutex = new Mutex(true, "Global\\CatKeyboardDesktopPet_SingleInstance", out createdNew);
+                if (createdNew) break;
+                _singleInstanceMutex.Dispose();
+                _singleInstanceMutex = null;
+                if (attempt + 1 < maxAttempts)
+                {
+                    Thread.Sleep(150);
+                }
+            }
             if (!createdNew)
             {
                 return;

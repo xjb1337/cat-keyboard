@@ -1,7 +1,9 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Threading;
 
 namespace CatKeyboard.Models
 {
@@ -208,6 +210,15 @@ namespace CatKeyboard.Models
         [DataMember] public bool RestReminderEnabled { get; set; }
         [DataMember] public int RestReminderMinutes { get; set; }
 
+        // V3 persistent preferences & updater state (non-destructive migration)
+        [DataMember] public bool V3Initialized { get; set; }
+        [DataMember] public bool ManualPrivacy { get; set; }
+        [DataMember] public int LastSettingsTab { get; set; }
+        [DataMember] public bool AutoCheckUpdates { get; set; }
+        [DataMember] public string SkippedUpdateVersion { get; set; }
+
+        private static readonly object SaveLock = new object();
+
         public ShiftMode ShiftMode
         {
             get { return (ShiftMode)ShiftModeValue; }
@@ -297,6 +308,7 @@ namespace CatKeyboard.Models
             SoundVolume = 0.55;
 
             ApplyV2Defaults();
+            ApplyV3Defaults();
         }
 
         private void ApplyV2Defaults()
@@ -317,10 +329,95 @@ namespace CatKeyboard.Models
             RestReminderMinutes = 45;
         }
 
+        private void ApplyV3Defaults()
+        {
+            V3Initialized = true;
+            ManualPrivacy = false;
+            LastSettingsTab = 0;
+            AutoCheckUpdates = true;
+            SkippedUpdateVersion = string.Empty;
+        }
+
+        public void ResetToDefaults(bool preserveWindowPosition)
+        {
+            double? savedLeft = preserveWindowPosition ? WindowLeft : null;
+            double? savedTop = preserveWindowPosition ? WindowTop : null;
+            bool savedAutoStart = AutoStart;
+
+            Scale = 1.0;
+            Opacity = 1.0;
+            IsLockedClickThrough = false;
+            ShiftMode = ShiftMode.Auto;
+            DayStartHour = 6;
+            DayStartMinute = 0;
+            NightStartHour = 18;
+            NightStartMinute = 0;
+            ShowBubbles = true;
+            ShowScrollBubbles = true;
+            PrivacyAutoPassword = true;
+            PrivacyMaskStyle = PrivacyMaskStyle.MaskDots;
+            AutoStart = savedAutoStart;
+
+            SoundInitialized = true;
+            SoundEnabled = true;
+            SoundTyping = true;
+            SoundInteract = true;
+            SoundVolume = 0.55;
+
+            ApplyV2Defaults();
+            ApplyV3Defaults();
+
+            WindowLeft = savedLeft;
+            WindowTop = savedTop;
+            Clamp();
+        }
+
+        public static bool IsPortableMode
+        {
+            get
+            {
+                string portablePath = GetPortableSettingsPath();
+                return !string.IsNullOrEmpty(portablePath) && File.Exists(portablePath);
+            }
+        }
+
+        private static string GetPortableSettingsPath()
+        {
+            try
+            {
+                string exePath = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    string dir = Path.GetDirectoryName(exePath);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        return Path.Combine(dir, "settings.json");
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static string SettingsDirectory
+        {
+            get
+            {
+                return Path.GetDirectoryName(SettingsFilePath);
+            }
+        }
+
         public static string SettingsFilePath
         {
             get
             {
+                string portablePath = GetPortableSettingsPath();
+                if (!string.IsNullOrEmpty(portablePath) && File.Exists(portablePath))
+                {
+                    return portablePath;
+                }
                 string dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "CatKeyboard");
@@ -335,49 +432,73 @@ namespace CatKeyboard.Models
 
         internal static AppSettings LoadFromFile(string path)
         {
+            AppSettings loaded = TryDeserializeFile(path);
+            if (loaded == null)
+            {
+                string backupPath = path + ".bak";
+                loaded = TryDeserializeFile(backupPath);
+                if (loaded != null)
+                {
+                    // Heal corrupted primary settings file from backup automatically.
+                    loaded.SaveToFile(path);
+                }
+            }
+            if (loaded != null)
+            {
+                return loaded;
+            }
+            return new AppSettings();
+        }
+
+        private static AppSettings TryDeserializeFile(string path)
+        {
             try
             {
-                if (File.Exists(path))
+                if (!File.Exists(path)) return null;
+                byte[] bytes = File.ReadAllBytes(path);
+                if (bytes == null || bytes.Length == 0) return null;
+
+                // Older releases wrote a UTF-8 BOM.
+                int start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+                using (MemoryStream ms = new MemoryStream(bytes, start, bytes.Length - start))
                 {
-                    byte[] bytes = File.ReadAllBytes(path);
-                    // Older releases wrote a UTF-8 BOM.
-                    int start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
-                    using (MemoryStream ms = new MemoryStream(bytes, start, bytes.Length - start))
+                    DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(AppSettings));
+                    AppSettings loaded = serializer.ReadObject(ms) as AppSettings;
+                    if (loaded != null)
                     {
-                        DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(AppSettings));
-                        AppSettings loaded = serializer.ReadObject(ms) as AppSettings;
-                        if (loaded != null)
+                        if (!loaded.SoundInitialized)
                         {
-                            if (!loaded.SoundInitialized)
-                            {
-                                loaded.SoundInitialized = true;
-                                loaded.SoundEnabled = true;
-                                loaded.SoundTyping = true;
-                                loaded.SoundInteract = true;
-                                loaded.SoundVolume = 0.55;
-                            }
-                            if (!loaded.V2Initialized)
-                            {
-                                loaded.ApplyV2Defaults();
-                                if (loaded.ShiftMode == ShiftMode.ForceWhite)
-                                {
-                                    loaded.FixedCatVariant = CatVariant.White;
-                                }
-                                else if (loaded.ShiftMode == ShiftMode.ForceBlack)
-                                {
-                                    loaded.FixedCatVariant = CatVariant.Black;
-                                }
-                            }
-                            loaded.Clamp();
-                            return loaded;
+                            loaded.SoundInitialized = true;
+                            loaded.SoundEnabled = true;
+                            loaded.SoundTyping = true;
+                            loaded.SoundInteract = true;
+                            loaded.SoundVolume = 0.55;
                         }
+                        if (!loaded.V2Initialized)
+                        {
+                            loaded.ApplyV2Defaults();
+                            if (loaded.ShiftMode == ShiftMode.ForceWhite)
+                            {
+                                loaded.FixedCatVariant = CatVariant.White;
+                            }
+                            else if (loaded.ShiftMode == ShiftMode.ForceBlack)
+                            {
+                                loaded.FixedCatVariant = CatVariant.Black;
+                            }
+                        }
+                        if (!loaded.V3Initialized)
+                        {
+                            loaded.ApplyV3Defaults();
+                        }
+                        loaded.Clamp();
+                        return loaded;
                     }
                 }
             }
             catch
             {
             }
-            return new AppSettings();
+            return null;
         }
 
         public void Save()
@@ -387,37 +508,80 @@ namespace CatKeyboard.Models
 
         internal void SaveToFile(string path)
         {
-            string temporaryPath = null;
-            try
+            lock (SaveLock)
             {
                 Clamp();
                 string dir = Path.GetDirectoryName(path);
-                if (!Directory.Exists(dir))
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 {
-                    Directory.CreateDirectory(dir);
+                    try { Directory.CreateDirectory(dir); } catch { return; }
                 }
 
-                DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(AppSettings));
-                temporaryPath = Path.Combine(dir, Path.GetRandomFileName());
-                using (FileStream stream = File.Open(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                byte[] payload;
+                try
                 {
-                    serializer.WriteObject(stream, this);
-                    stream.Flush(false);
+                    DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(AppSettings));
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        serializer.WriteObject(ms, this);
+                        payload = ms.ToArray();
+                    }
                 }
-                if (File.Exists(path)) File.Replace(temporaryPath, path, null);
-                else File.Move(temporaryPath, path);
-                temporaryPath = null;
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            finally
-            {
-                if (temporaryPath != null)
+                catch
                 {
-                    try { File.Delete(temporaryPath); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
+                    return;
                 }
+
+                string backupPath = path + ".bak";
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    string temporaryPath = null;
+                    try
+                    {
+                        temporaryPath = Path.Combine(dir, Path.GetRandomFileName());
+                        using (FileStream stream = File.Open(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            stream.Write(payload, 0, payload.Length);
+                            stream.Flush(true);
+                        }
+
+                        if (File.Exists(path))
+                        {
+                            File.Replace(temporaryPath, path, backupPath, true);
+                        }
+                        else
+                        {
+                            File.Move(temporaryPath, path);
+                        }
+                        temporaryPath = null;
+                        return;
+                    }
+                    catch (IOException)
+                    {
+                        if (attempt < 3) Thread.Sleep(25 * (attempt + 1));
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        if (attempt < 3) Thread.Sleep(25 * (attempt + 1));
+                    }
+                    finally
+                    {
+                        if (temporaryPath != null)
+                        {
+                            try { File.Delete(temporaryPath); }
+                            catch (IOException) { }
+                            catch (UnauthorizedAccessException) { }
+                        }
+                    }
+                }
+
+                // Fallback direct write if atomic File.Replace is blocked by AV/indexer
+                try
+                {
+                    File.WriteAllBytes(path, payload);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
 
@@ -447,6 +611,8 @@ namespace CatKeyboard.Models
             if (StatsOverlayModeValue < 0 || StatsOverlayModeValue > 2) StatsOverlayModeValue = 0;
             if (RestReminderMinutes < 10) RestReminderMinutes = 10;
             if (RestReminderMinutes > 180) RestReminderMinutes = 180;
+            if (LastSettingsTab < 0 || LastSettingsTab > 5) LastSettingsTab = 0;
+            if (SkippedUpdateVersion == null) SkippedUpdateVersion = string.Empty;
         }
     }
 }

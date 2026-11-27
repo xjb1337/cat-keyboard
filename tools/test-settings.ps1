@@ -17,7 +17,7 @@ function Assert-Equal {
 function Assert-RoundTrip {
     param($Expected)
     $actual = $load.Invoke($null, @($path.psobject.BaseObject))
-    foreach ($property in 'Scale','WindowLeft','ShowBubbles','IsLockedClickThrough','PrivacyMaskStyle','DayCatVariant','NightCatVariant','FixedCatVariant','KeyboardTheme','Accessory','BubbleFilter','SoundProfile','FullscreenBehavior','StatsOverlayMode','SnapToEdges','AltDragWhenLocked','RestReminderEnabled','RestReminderMinutes') {
+    foreach ($property in 'Scale','WindowLeft','ShowBubbles','IsLockedClickThrough','PrivacyMaskStyle','DayCatVariant','NightCatVariant','FixedCatVariant','KeyboardTheme','Accessory','BubbleFilter','SoundProfile','FullscreenBehavior','StatsOverlayMode','SnapToEdges','AltDragWhenLocked','RestReminderEnabled','RestReminderMinutes','ManualPrivacy','LastSettingsTab','AutoCheckUpdates','SkippedUpdateVersion') {
         Assert-Equal $actual.$property $Expected.$property $property
     }
 }
@@ -43,6 +43,10 @@ try {
     $settings.AltDragWhenLocked = $false
     $settings.RestReminderEnabled = $false
     $settings.RestReminderMinutes = 60
+    $settings.ManualPrivacy = $true
+    $settings.LastSettingsTab = 4
+    $settings.AutoCheckUpdates = $false
+    $settings.SkippedUpdateVersion = '2.9.9'
     $save.Invoke($settings, @($path.psobject.BaseObject))
     Assert-RoundTrip $settings
 
@@ -54,6 +58,13 @@ try {
     $save.Invoke($settings, @($path.psobject.BaseObject))
     Assert-RoundTrip $settings
     if ([IO.File]::ReadAllBytes($path)[0] -ne 0x7B) { throw 'Unexpected file prefix' }
+
+    # 1b. Backup recovery test when primary settings.json is corrupted
+    if (-not (Test-Path ($path + '.bak'))) { throw 'Expected .bak backup file after second save' }
+    [IO.File]::WriteAllText($path, '{corrupted json', [Text.UTF8Encoding]::new($false))
+    $healed = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $healed.ManualPrivacy $true 'Healed ManualPrivacy from .bak'
+    Assert-Equal $healed.LastSettingsTab 4 'Healed LastSettingsTab from .bak'
 
     # 2. Legacy V1 JSON migration test (no V2Initialized field)
     $legacyJson = '{"Scale":1.25,"Opacity":0.85,"ShiftModeValue":2,"DayStartHour":7,"NightStartHour":19,"ShowBubbles":true,"SoundInitialized":true,"SoundEnabled":true,"SoundVolume":0.5}'
@@ -101,9 +112,16 @@ try {
     $se.SoundProfile = [CatKeyboard.Models.SoundProfileKind]::Clicky
     $se.Dispose()
 
-    'Passed fresh save, legacy BOM load, V1->V2 migration, 5-breed shift, stats store, icons, and sound synthesis.'
+    # 6. UpdateService semantic version comparison
+    Assert-Equal ([CatKeyboard.Services.UpdateService]::NormalizeVersion('v2.1.0-beta.1')) '2.1.0' 'NormalizeVersion'
+    Assert-Equal ([CatKeyboard.Services.UpdateService]::CompareVersions('v2.1.0', '2.0.9') -gt 0) $true 'Version 2.1.0 > 2.0.9'
+    Assert-Equal ([CatKeyboard.Services.UpdateService]::CompareVersions('2.1.0', 'v2.1.0')) 0 'Version equal'
+    Assert-Equal ([CatKeyboard.Services.UpdateService]::CompareVersions('2.0.0', '2.1.0') -lt 0) $true 'Version 2.0.0 < 2.1.0'
+
+    'Passed fresh save, backup recovery, legacy BOM load, V1->V2->V3 migration, 5-breed shift, stats store, icons, sound synthesis, and update version checks.'
 }
 finally {
     if (Test-Path $path) { [IO.File]::Delete($path) }
+    if (Test-Path ($path + '.bak')) { [IO.File]::Delete($path + '.bak') }
     if (Test-Path $statsPath) { [IO.File]::Delete($statsPath) }
 }

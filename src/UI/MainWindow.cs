@@ -47,6 +47,8 @@ namespace CatKeyboard.UI
         private bool _isDraggingWindow;
         private bool _isFullscreenSuppressed;
         private int _lastTooltipKeys = -1;
+        private UpdateReleaseInfo _latestUpdate;
+        private DispatcherTimer _startupUpdateTimer;
 
         private bool KeyboardProtected()
         {
@@ -97,6 +99,7 @@ namespace CatKeyboard.UI
             MouseRightButtonUp += OnWindowMouseRightButtonUp;
 
             _privacyGuard = new PrivacyGuard();
+            _privacyGuard.IsManualPrivacy = _settings.ManualPrivacy;
             _inputHook = new GlobalInputHook(KeyboardProtected);
             _soundEngine = new SoundEngine();
             _soundEngine.Volume = _settings.SoundVolume;
@@ -115,6 +118,23 @@ namespace CatKeyboard.UI
             SourceInitialized += OnSourceInitialized;
             Loaded += OnWindowLoaded;
             Closing += OnWindowClosing;
+            if (Application.Current != null)
+            {
+                Application.Current.SessionEnding += OnSessionEnding;
+            }
+        }
+
+        private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+        {
+            try
+            {
+                SaveWindowPosition();
+                _settings.Save();
+                _statsTracker.Flush();
+            }
+            catch
+            {
+            }
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
@@ -127,6 +147,12 @@ namespace CatKeyboard.UI
             }
 
             ApplyExtendedWindowStyles(hwnd);
+            if (_settings.WindowLeft.HasValue && _settings.WindowTop.HasValue)
+            {
+                Left = _settings.WindowLeft.Value;
+                Top = _settings.WindowTop.Value;
+                ClampPositionToScreen();
+            }
 
             _privacyHotkeyAvailable = NativeMethods.RegisterHotKey(
                 hwnd,
@@ -153,6 +179,46 @@ namespace CatKeyboard.UI
 
             string icon = CatCatalog.IsDarkMood(_renderer.CurrentVariant) ? "☾ " : "☀ ";
             _renderer.ShowBubble(icon + CatCatalog.GetShortName(_renderer.CurrentVariant) + "就位!", BubbleKind.Shift, false);
+
+            if (_settings.AutoCheckUpdates)
+            {
+                _startupUpdateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4.0) };
+                _startupUpdateTimer.Tick += delegate
+                {
+                    if (_startupUpdateTimer != null)
+                    {
+                        _startupUpdateTimer.Stop();
+                        _startupUpdateTimer = null;
+                    }
+                    RunBackgroundUpdateCheck();
+                };
+                _startupUpdateTimer.Start();
+            }
+        }
+
+        private void RunBackgroundUpdateCheck()
+        {
+            UpdateService.CheckForUpdatesAsync(delegate(UpdateReleaseInfo info)
+            {
+                if (info == null || !string.IsNullOrEmpty(info.ErrorMessage)) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isExiting) return;
+                    _latestUpdate = info;
+                    if (_settingsWindow != null && _settingsWindow.IsLoaded)
+                    {
+                        _settingsWindow.SetUpdateReleaseInfo(info);
+                    }
+                    if (info.HasUpdate)
+                    {
+                        RefreshTrayMenu(false);
+                        if (!string.Equals(_settings.SkippedUpdateVersion, info.Version, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _renderer.ShowBubble("✨ 发现新版本 v" + info.Version + "，设置页可更新", BubbleKind.Reminder, false);
+                        }
+                    }
+                }));
+            });
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -165,6 +231,15 @@ namespace CatKeyboard.UI
 
             CompositionTarget.Rendering -= OnCompositionRendering;
             _shiftTimer.Stop();
+            if (_startupUpdateTimer != null)
+            {
+                _startupUpdateTimer.Stop();
+                _startupUpdateTimer = null;
+            }
+            if (Application.Current != null)
+            {
+                Application.Current.SessionEnding -= OnSessionEnding;
+            }
 
             if (_hwndSource != null)
             {
@@ -191,6 +266,7 @@ namespace CatKeyboard.UI
             }
 
             SaveWindowPosition();
+            _settings.Save();
         }
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -705,6 +781,7 @@ namespace CatKeyboard.UI
             Left = work.Right - Width - 24.0;
             Top = work.Bottom - Height - 12.0;
             SaveWindowPosition();
+            _settings.Save();
         }
 
         private void SnapPositionToMonitorEdges()
@@ -763,6 +840,8 @@ namespace CatKeyboard.UI
         private void ToggleManualPrivacy()
         {
             _privacyGuard.IsManualPrivacy = !_privacyGuard.IsManualPrivacy;
+            _settings.ManualPrivacy = _privacyGuard.IsManualPrivacy;
+            _settings.Save();
             UpdatePrivacyFeedback(KeyboardProtected());
             if (_privacyGuard.IsManualPrivacy)
             {
@@ -801,10 +880,22 @@ namespace CatKeyboard.UI
 
         private void OpenSettingsWindow()
         {
+            OpenSettingsWindow(-1, false);
+        }
+
+        private void OpenSettingsForUpdate()
+        {
+            OpenSettingsWindow(5, true);
+        }
+
+        private void OpenSettingsWindow(int initialTabIndex, bool triggerUpdateCheck)
+        {
             if (_settingsWindow != null && _settingsWindow.IsLoaded)
             {
                 _settingsWindow.SyncActiveCat(_renderer.CurrentVariant);
                 _settingsWindow.RefreshStats();
+                if (_latestUpdate != null) _settingsWindow.SetUpdateReleaseInfo(_latestUpdate);
+                if (triggerUpdateCheck) _settingsWindow.OpenUpdateTabAndCheck();
                 _settingsWindow.Activate();
                 return;
             }
@@ -824,10 +915,17 @@ namespace CatKeyboard.UI
                 PreviewSoundSample,
                 PreviewSoundProfileSample,
                 _privacyHotkeyAvailable,
-                _lockHotkeyAvailable);
+                _lockHotkeyAvailable,
+                ExitApplication,
+                _latestUpdate,
+                initialTabIndex);
 
             _settingsWindow.Closed += delegate { _settingsWindow = null; };
             _settingsWindow.Show();
+            if (triggerUpdateCheck)
+            {
+                _settingsWindow.OpenUpdateTabAndCheck();
+            }
             _settingsWindow.Activate();
         }
 
@@ -982,6 +1080,12 @@ namespace CatKeyboard.UI
             WinForms.ToolStripMenuItem settingsItem = new WinForms.ToolStripMenuItem("设置...");
             settingsItem.Click += delegate { Dispatcher.BeginInvoke(new Action(OpenSettingsWindow)); };
 
+            string updateLabel = (_latestUpdate != null && _latestUpdate.HasUpdate)
+                ? ("✨ 发现新版本 v" + _latestUpdate.Version + "...")
+                : ("检查更新 (v" + AppInfo.Version + ")...");
+            WinForms.ToolStripMenuItem updateItem = new WinForms.ToolStripMenuItem(updateLabel);
+            updateItem.Click += delegate { Dispatcher.BeginInvoke(new Action(OpenSettingsForUpdate)); };
+
             WinForms.ToolStripMenuItem resetItem = new WinForms.ToolStripMenuItem("重置到右下角");
             resetItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ResetPositionToBottomRight)); };
 
@@ -998,6 +1102,7 @@ namespace CatKeyboard.UI
             menu.Items.Add(lockItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(settingsItem);
+            menu.Items.Add(updateItem);
             menu.Items.Add(resetItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(exitItem);
@@ -1037,6 +1142,10 @@ namespace CatKeyboard.UI
             menu.Items.Add(MakeWpfItem(LockMenuLabel, _settings.IsLockedClickThrough, ToggleLockClickThrough));
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeWpfItem("设置...", false, OpenSettingsWindow));
+            string wpfUpdLabel = (_latestUpdate != null && _latestUpdate.HasUpdate)
+                ? ("✨ 发现新版本 v" + _latestUpdate.Version + "...")
+                : "检查更新...";
+            menu.Items.Add(MakeWpfItem(wpfUpdLabel, false, OpenSettingsForUpdate));
             menu.Items.Add(MakeWpfItem("退出", false, ExitApplication));
 
             return menu;
