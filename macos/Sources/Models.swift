@@ -217,7 +217,7 @@ struct AppSettings: Codable {
         }
         if var healed = tryDecode(from: backupURL) {
             healed.clamp()
-            healed.save()
+            healed.save(preservingBackup: true)
             return healed
         }
         return AppSettings()
@@ -228,7 +228,7 @@ struct AppSettings: Codable {
         return try? JSONDecoder().decode(AppSettings.self, from: data)
     }
 
-    func save() {
+    func save(preservingBackup: Bool = false) {
         var copy = self
         copy.clamp()
         let encoder = JSONEncoder()
@@ -243,10 +243,10 @@ struct AppSettings: Codable {
             do {
                 try data.write(to: tmp, options: .atomic)
                 if fm.fileExists(atPath: url.path) {
-                    if fm.fileExists(atPath: bak.path) {
-                        try? fm.removeItem(at: bak)
+                    if !preservingBackup {
+                        let previous = try Data(contentsOf: url)
+                        try previous.write(to: bak, options: .atomic)
                     }
-                    try? fm.copyItem(at: url, to: bak)
                     _ = try fm.replaceItemAt(url, withItemAt: tmp)
                 } else {
                     try fm.moveItem(at: tmp, to: url)

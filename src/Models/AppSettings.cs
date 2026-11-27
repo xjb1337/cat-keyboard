@@ -440,7 +440,7 @@ namespace CatKeyboard.Models
                 if (loaded != null)
                 {
                     // Heal corrupted primary settings file from backup automatically.
-                    loaded.SaveToFile(path);
+                    loaded.WriteSettings(path, null);
                 }
             }
             if (loaded != null)
@@ -508,6 +508,11 @@ namespace CatKeyboard.Models
 
         internal void SaveToFile(string path)
         {
+            WriteSettings(path, path + ".bak");
+        }
+
+        private void WriteSettings(string path, string backupPath)
+        {
             lock (SaveLock)
             {
                 Clamp();
@@ -532,7 +537,6 @@ namespace CatKeyboard.Models
                     return;
                 }
 
-                string backupPath = path + ".bak";
                 for (int attempt = 0; attempt < 4; attempt++)
                 {
                     string temporaryPath = null;

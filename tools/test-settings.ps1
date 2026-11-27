@@ -65,6 +65,10 @@ try {
     $healed = $load.Invoke($null, @($path.psobject.BaseObject))
     Assert-Equal $healed.ManualPrivacy $true 'Healed ManualPrivacy from .bak'
     Assert-Equal $healed.LastSettingsTab 4 'Healed LastSettingsTab from .bak'
+    [IO.File]::WriteAllText($path, '{corrupted again')
+    $healed = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $healed.Scale 1.65 'Repeated recovery preserves the original backup'
+    Assert-Equal (([IO.File]::ReadAllText($path) | ConvertFrom-Json).Scale) 1.65 'Repaired primary'
 
     # 2. Legacy V1 JSON migration test (no V2Initialized field)
     $legacyJson = '{"Scale":1.25,"Opacity":0.85,"ShiftModeValue":2,"DayStartHour":7,"NightStartHour":19,"ShowBubbles":true,"SoundInitialized":true,"SoundEnabled":true,"SoundVolume":0.5}'
