@@ -82,10 +82,12 @@ namespace CatKeyboard.Visuals
 
         // Time & idle micro-animations
         private double _elapsed;
+        private double _breathPhase;
         private double _idleSeconds;
         private bool _isSleeping;
         private double _sleepBlend;
         private double _wakeBounce;
+        private double _wakeStrength;
 
         // Blinking & ear twitch
         private double _blinkCountdown = 2.6;
@@ -306,7 +308,8 @@ namespace CatKeyboard.Visuals
         public void TriggerRestReminder(int minutes)
         {
             WakeUp();
-            _wakeBounce = 0.9;
+            _wakeStrength = 0.75;
+            _wakeBounce = 1.0;
             string text = string.Format("☕ 已连续活跃 {0} 分钟，伸个懒腰休息一下吧~", minutes);
             _bubbles.Push(text, BubbleKind.Reminder, false);
             SpawnParticle(ParticleKind.Heart, 184.0, 134.0, -18.0, -34.0, 1.3, 7.2, Color.FromRgb(204, 120, 92));
@@ -464,7 +467,15 @@ namespace CatKeyboard.Visuals
             if (_isSleeping)
             {
                 _isSleeping = false;
-                _wakeBounce = 1.0;
+                if (_sleepBlend > 0.15)
+                {
+                    _wakeStrength = Clamp(_sleepBlend, 0.25, 1.0);
+                    _wakeBounce = 1.0;
+                    _leftEarAngle = -4.5 * _wakeStrength;
+                    _rightEarAngle = 4.5 * _wakeStrength;
+                    _blinkProgress = 0.0;
+                    if (_blinkCountdown < 1.2) _blinkCountdown = 1.2;
+                }
             }
             _idleSeconds = 0.0;
         }
@@ -989,11 +1000,23 @@ namespace CatKeyboard.Visuals
                 _isSleeping = true;
             }
             double sleepTarget = _isSleeping ? 1.0 : 0.0;
-            _sleepBlend += (sleepTarget - _sleepBlend) * Math.Min(1.0, dt * 4.5);
+            double sleepRate = _isSleeping ? 1.8 : 3.2;
+            _sleepBlend += (sleepTarget - _sleepBlend) * Math.Min(1.0, dt * sleepRate);
+
+            double breathRate = 1.9 - _sleepBlend * 0.75;
+            _breathPhase += dt * breathRate;
+            if (_breathPhase > Math.PI * 2000.0)
+            {
+                _breathPhase -= Math.PI * 2000.0;
+            }
 
             if (_wakeBounce > 0.0)
             {
-                _wakeBounce = Math.Max(0.0, _wakeBounce - dt * 4.2);
+                _wakeBounce = Math.Max(0.0, _wakeBounce - dt * 1.8);
+                if (_wakeBounce <= 0.0)
+                {
+                    _wakeStrength = 0.0;
+                }
             }
 
             if (_isHandoverActive)
@@ -1385,10 +1408,11 @@ namespace CatKeyboard.Visuals
             bool isDarkCoat = CatCatalog.IsDarkMood(variant);
             bool isChubby = (variant == CatVariant.Black || variant == CatVariant.Orange);
 
-            double breathRate = 1.9 - _sleepBlend * 0.75;
-            double breath = Math.Sin(_elapsed * breathRate) * (2.0 - _sleepBlend * 0.5);
+            double breath = Math.Sin(_breathPhase) * (2.0 - _sleepBlend * 0.5);
             double sleepDipY = _sleepBlend * 7.5;
-            double wakePopY = -Math.Sin(_wakeBounce * Math.PI) * 7.5;
+            double wakeT = 1.0 - _wakeBounce;
+            double wakeWave = (_wakeBounce > 0.0) ? Math.Sin(wakeT * Math.PI) : 0.0;
+            double wakePopY = -(wakeWave * wakeWave) * 3.2 * _wakeStrength;
             double typingBounce = (_leftPawDown + _rightPawDown) * 1.3;
 
             double purrShiverX = (_petIntensity > 0.12) ? Math.Sin(_elapsed * 32.0) * _petIntensity * 0.75 : 0.0;
@@ -1985,7 +2009,7 @@ namespace CatKeyboard.Visuals
         private void DrawPaws(DrawingContext dc, ThemePalette p, CatVariant variant, bool isWaving, double wavePhase)
         {
             bool isDarkCoat = CatCatalog.IsDarkMood(variant);
-            double breath = Math.Sin(_elapsed * 1.9) * 1.5;
+            double breath = Math.Sin(_breathPhase) * (1.5 - _sleepBlend * 0.45);
 
             double catLeftKeyX = KbX + KbPadX + (1.0 - _leftTargetNormX) * (KbW - KbPadX * 2.0);
             double catLeftKeyY = KbY + KbPadY + (1.0 - _leftTargetNormY) * (KbH - KbPadY * 2.0) - 4.0;
