@@ -94,7 +94,7 @@ final class GlobalInputMonitor {
         }
     }
 
-    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+    func handleCGEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -107,12 +107,12 @@ final class GlobalInputMonitor {
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
             let isCtrlOpt = flags.contains(.maskControl) && flags.contains(.maskAlternate)
-            if isCtrlOpt && keyCode == kVK_ANSI_P {
-                DispatchQueue.main.async { [weak self] in self?.onTogglePrivacyHotkey?() }
-                return
-            }
-            if isCtrlOpt && keyCode == kVK_ANSI_L {
-                DispatchQueue.main.async { [weak self] in self?.onToggleLockHotkey?() }
+            if isCtrlOpt && (keyCode == kVK_ANSI_P || keyCode == kVK_ANSI_L) {
+                guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+                DispatchQueue.main.async { [weak self] in
+                    if keyCode == kVK_ANSI_P { self?.onTogglePrivacyHotkey?() }
+                    else { self?.onToggleLockHotkey?() }
+                }
                 return
             }
             DispatchQueue.main.async { [weak self] in self?.onKeyDown?(keyCode, flags) }
@@ -124,15 +124,7 @@ final class GlobalInputMonitor {
         case .flagsChanged:
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            let isPressed: Bool
-            switch keyCode {
-            case kVK_Shift, kVK_RightShift: isPressed = flags.contains(.maskShift)
-            case kVK_Control, kVK_RightControl: isPressed = flags.contains(.maskControl)
-            case kVK_Option, kVK_RightOption: isPressed = flags.contains(.maskAlternate)
-            case kVK_Command, kVK_RightCommand: isPressed = flags.contains(.maskCommand)
-            case kVK_CapsLock: isPressed = flags.contains(.maskAlphaShift)
-            default: isPressed = false
-            }
+            let isPressed = Self.modifierIsDown(keyCode: keyCode, flags: flags)
             DispatchQueue.main.async { [weak self] in
                 if isPressed {
                     self?.onKeyDown?(keyCode, flags)
@@ -167,6 +159,24 @@ final class GlobalInputMonitor {
         default:
             break
         }
+    }
+
+    static func modifierIsDown(keyCode: Int, flags: CGEventFlags) -> Bool {
+        if keyCode == kVK_CapsLock { return flags.contains(.maskAlphaShift) }
+
+        // Device-dependent NX modifier bits in the event snapshot (ev_keymap.h).
+        let side: UInt64
+        let pair: UInt64
+        switch keyCode {
+        case kVK_Shift, kVK_RightShift:     (side, pair) = (keyCode == kVK_Shift ? 0x02 : 0x04, 0x06)
+        case kVK_Command, kVK_RightCommand: (side, pair) = (keyCode == kVK_Command ? 0x08 : 0x10, 0x18)
+        case kVK_Option, kVK_RightOption:   (side, pair) = (keyCode == kVK_Option ? 0x20 : 0x40, 0x60)
+        case kVK_Control, kVK_RightControl: (side, pair) = (keyCode == kVK_Control ? 0x01 : 0x2000, 0x2001)
+        default: return false
+        }
+        if flags.rawValue & pair != 0 { return flags.rawValue & side != 0 }
+        if flags.intersection([.maskShift, .maskCommand, .maskAlternate, .maskControl]).isEmpty { return false }
+        return CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(keyCode))
     }
 
     private func emitNormalizedMouseFromAppKit() {

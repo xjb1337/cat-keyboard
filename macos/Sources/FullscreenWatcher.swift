@@ -3,8 +3,10 @@ import CoreGraphics
 
 enum FullscreenWatcher {
     static func isFullscreenAppOnScreen(of window: NSWindow?) -> Bool {
-        guard let screen = window?.screen ?? NSScreen.main else { return false }
-        let screenFrame = screen.frame
+        guard let screen = window?.screen ?? NSScreen.main,
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+        let screenFrame = CGDisplayBounds(number.uint32Value)
+        guard !screenFrame.isEmpty else { return false }
         let myPid = ProcessInfo.processInfo.processIdentifier
 
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
@@ -25,14 +27,13 @@ enum FullscreenWatcher {
                   let x = boundsDict["X"], let y = boundsDict["Y"] else {
                 continue
             }
-            if w >= screenFrame.width - 6 && h >= screenFrame.height - 6 {
-                // Verify window center lies on same display bounds (CG coordinates have top-left origin on primary screen)
-                let centerX = x + w * 0.5
-                if centerX >= screenFrame.minX - 10 && centerX <= screenFrame.maxX + 10 {
-                    return true
-                }
-            }
+            let bounds = CGRect(x: x, y: y, width: w, height: h)
+            if coversDisplay(windowBounds: bounds, displayBounds: screenFrame) { return true }
         }
         return false
+    }
+
+    static func coversDisplay(windowBounds: CGRect, displayBounds: CGRect) -> Bool {
+        windowBounds.contains(displayBounds.insetBy(dx: 3, dy: 3))
     }
 }

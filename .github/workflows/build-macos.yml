@@ -28,6 +28,8 @@ jobs:
           mkdir -p /tmp/ck_verify
           cat > /tmp/ck_verify/main.swift << 'EOF'
           import Foundation
+          import CoreGraphics
+          import Carbon.HIToolbox
           var s = AppSettings()
           s.scale = 1.45
           s.windowX = 320
@@ -47,13 +49,47 @@ jobs:
           precondition(loaded.manualPrivacy == true, "ManualPrivacy mismatch")
           precondition(loaded.lastSettingsTab == 4, "LastSettingsTab mismatch")
 
+          s.scale = 0.75
+          s.save()
+          for _ in 0..<2 {
+              try Data("{broken".utf8).write(to: AppSettings.settingsURL)
+              precondition(abs(AppSettings.load().scale - 1.45) < 0.001, "Repeated backup recovery failed")
+          }
+
+          let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+          precondition(FullscreenWatcher.coversDisplay(windowBounds: screen, displayBounds: screen))
+          for other in [screen.offsetBy(dx: 0, dy: -1080), screen.offsetBy(dx: 0, dy: 1080), screen.offsetBy(dx: 1920, dy: 0)] {
+              precondition(!FullscreenWatcher.coversDisplay(windowBounds: other, displayBounds: screen))
+          }
+          let bothShifts = CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x06)
+          let rightShift = CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x04)
+          precondition(GlobalInputMonitor.modifierIsDown(keyCode: kVK_Shift, flags: bothShifts))
+          precondition(!GlobalInputMonitor.modifierIsDown(keyCode: kVK_Shift, flags: rightShift))
+          precondition(GlobalInputMonitor.modifierIsDown(keyCode: kVK_RightShift, flags: rightShift))
+          precondition(!GlobalInputMonitor.modifierIsDown(keyCode: kVK_RightShift, flags: []))
+          let monitor = GlobalInputMonitor()
+          var privacyToggles = 0, lockToggles = 0
+          monitor.onTogglePrivacyHotkey = { privacyToggles += 1 }
+          monitor.onToggleLockHotkey = { lockToggles += 1 }
+          for code in [kVK_ANSI_P, kVK_ANSI_L] {
+              let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+              event.flags = [.maskControl, .maskAlternate]
+              for repeatFlag: Int64 in [0, 1, 1] {
+                  event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatFlag)
+                  monitor.handleCGEvent(type: .keyDown, event: event)
+              }
+          }
+          RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+          precondition(privacyToggles == 1 && lockToggles == 1, "Held shortcut toggled repeatedly")
+
           precondition(UpdateService.normalizeVersion("v2.1.0-beta.1") == "2.1.0", "NormalizeVersion failed")
           precondition(UpdateService.compareVersions("v2.1.0", "2.0.9") > 0, "CompareVersions > failed")
           precondition(UpdateService.compareVersions("2.1.0", "v2.1.0") == 0, "CompareVersions == failed")
           print("macOS logic verification passed!")
           EOF
-          swiftc -swift-version 5 macos/Sources/AppInfo.swift macos/Sources/Models.swift macos/Sources/UpdateService.swift /tmp/ck_verify/main.swift -framework AppKit -o /tmp/ck_verify/verify_macos
+          swiftc -swift-version 5 macos/Sources/{AppInfo,Models,UpdateService,FullscreenWatcher,GlobalInputMonitor}.swift /tmp/ck_verify/main.swift -framework AppKit -framework Carbon -o /tmp/ck_verify/verify_macos
           /tmp/ck_verify/verify_macos
+          sh macos/tests/test-update.sh
 
       - name: Upload CatKeyboard-macOS.zip artifact
         uses: actions/upload-artifact@v4
