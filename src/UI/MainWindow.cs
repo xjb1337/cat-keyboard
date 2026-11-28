@@ -37,6 +37,7 @@ namespace CatKeyboard.UI
         private SettingsWindow _settingsWindow;
 
         private long _lastFrameTick;
+        private long _lastStatsTick;
         private readonly HashSet<int> _pressedKeys = new HashSet<int>();
         private int _pendingSoloModifierVk;
         private bool _isCursorOnCatInteractive;
@@ -175,6 +176,7 @@ namespace CatKeyboard.UI
             _shiftTimer.Start();
 
             _lastFrameTick = Stopwatch.GetTimestamp();
+            _lastStatsTick = _lastFrameTick;
             CompositionTarget.Rendering += OnCompositionRendering;
 
             string icon = CatCatalog.IsDarkMood(_renderer.CurrentVariant) ? "☾ " : "☀ ";
@@ -310,15 +312,26 @@ namespace CatKeyboard.UI
             InputEvent ev;
             while (_inputHook.TryDequeue(out ev))
             {
+                // A delayed frame can contain inputs separated by a full idle session.
+                AdvanceStatsTo(Math.Min(ev.TimestampTicks, nowTick));
                 HandleInputEvent(ev);
             }
 
-            _statsTracker.Update(dt, _settings.RestReminderEnabled, _settings.RestReminderMinutes);
+            AdvanceStatsTo(nowTick);
             _renderer.TodayKeystrokes = _statsTracker.Today.KeyPresses;
             _renderer.CurrentWpm = _statsTracker.CurrentWpm;
 
             UpdatePrivacyFeedback(KeyboardProtected());
             _renderer.Update(dt);
+        }
+
+        private void AdvanceStatsTo(long tick)
+        {
+            if (tick <= _lastStatsTick) return;
+            double elapsed = (double)(tick - _lastStatsTick) / Stopwatch.Frequency;
+            _lastStatsTick = tick;
+            _statsTracker.Update(elapsed, _settings.RestReminderEnabled && !_isFullscreenSuppressed,
+                _settings.RestReminderMinutes);
         }
 
         private void UpdateCursorHoverAndAltUnlock()
@@ -413,19 +426,19 @@ namespace CatKeyboard.UI
             {
                 case InputEventKind.KeyDown:
                 {
-                    bool isAutoRepeat = _pressedKeys.Contains(ev.VkCode);
-                    _pressedKeys.Add(ev.VkCode);
+                    int physicalKey = ev.PhysicalKey;
+                    bool isAutoRepeat = !_pressedKeys.Add(physicalKey);
                     if (!isAutoRepeat)
                     {
                         _statsTracker.RecordKeyPress();
                     }
                     _renderer.OnKeyDown(ev.VkCode);
 
-                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping &&
+                    bool auditioning = _settingsWindow != null && _settingsWindow.IsAuditioning;
+                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && (_settings.SoundTyping || auditioning) &&
                         (!isAutoRepeat || ev.VkCode == 0x08 || ev.VkCode == 0x2E || ev.VkCode == 0x20))
                     {
-                        bool isBigKey = (ev.VkCode == 0x20 || ev.VkCode == 0x0D || ev.VkCode == 0x08);
-                        _soundEngine.PlayKey(isBigKey);
+                        _soundEngine.PlayKey(physicalKey);
                     }
 
                     if (KeyFormatter.IsModifier(ev.VkCode))
@@ -449,7 +462,7 @@ namespace CatKeyboard.UI
                 }
                 case InputEventKind.KeyUp:
                 {
-                    _pressedKeys.Remove(ev.VkCode);
+                    _pressedKeys.Remove(ev.PhysicalKey);
                     _renderer.OnKeyUp(ev.VkCode);
 
                     if (_pendingSoloModifierVk == ev.VkCode)
@@ -484,6 +497,7 @@ namespace CatKeyboard.UI
                 case InputEventKind.MouseWheel:
                 {
                     _renderer.OnMouseWheel(ev.WheelDelta);
+                    if (_renderer.IsSleeping) break;
                     if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
                     {
                         _soundEngine.Play(CatSoundEffect.MouseScroll);
@@ -696,7 +710,7 @@ namespace CatKeyboard.UI
         {
             _renderer.UseCompactLegends = _settings.Scale < 0.8;
             _renderer.KeyboardTheme = _settings.KeyboardTheme;
-            _renderer.Accessory = _settings.Accessory;
+            _renderer.OutfitForVariant = _settings.GetOutfit;
             _renderer.StatsOverlayMode = _settings.StatsOverlayMode;
             _renderer.IsSoundEnabled = _settings.SoundEnabled;
             _renderer.IsLockedClickThrough = _settings.IsLockedClickThrough;
@@ -947,22 +961,23 @@ namespace CatKeyboard.UI
 
         private void OnRendererPetInteraction()
         {
+            AdvanceStatsTo(Stopwatch.GetTimestamp());
             _statsTracker.RecordPetInteraction();
         }
 
         private void PreviewSoundSample()
         {
-            if (_settings.SoundEnabled)
+            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
                 _soundEngine.Enabled = true;
-                _soundEngine.PlayMeow(_renderer.CurrentVariant);
+                _soundEngine.PlayKey(false);
             }
         }
 
         private void PreviewSoundProfileSample(SoundProfileKind profile)
         {
-            if (_settings.SoundEnabled)
+            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
                 _soundEngine.Enabled = true;

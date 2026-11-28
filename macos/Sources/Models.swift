@@ -87,6 +87,35 @@ enum CatAccessoryKind: Int, Codable, CaseIterable {
     }
 }
 
+enum HeadwearKind: Int, Codable {
+    case none, headphones, miniCrown
+}
+
+struct CatOutfit: Codable, Equatable {
+    var glasses = false
+    var bow = false
+    var head: HeadwearKind = .none
+
+    init(glasses: Bool = false, bow: Bool = false, head: HeadwearKind = .none) {
+        self.glasses = glasses
+        self.bow = bow
+        self.head = head
+    }
+
+    init(accessory: CatAccessoryKind) {
+        self.init(glasses: accessory == .roundGlasses, bow: accessory == .bowTie,
+                  head: accessory == .headphones ? .headphones : (accessory == .miniCrown ? .miniCrown : .none))
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        glasses = try fields.decodeIfPresent(Bool.self, forKey: .glasses) ?? false
+        bow = try fields.decodeIfPresent(Bool.self, forKey: .bow) ?? false
+        let headValue = try fields.decodeIfPresent(Int.self, forKey: .head) ?? 0
+        head = HeadwearKind(rawValue: headValue) ?? .none
+    }
+}
+
 enum BubbleFilterMode: Int, Codable {
     case all = 0
     case shortcutsOnly = 1
@@ -141,6 +170,16 @@ struct AppSettings: Codable {
 
     var keyboardTheme: KeyboardThemeKind = .auto
     var accessory: CatAccessoryKind = .none
+    private var outfits: [Int: CatOutfit]?
+
+    func outfit(for cat: CatVariant) -> CatOutfit {
+        outfits?[cat.rawValue] ?? CatOutfit(accessory: accessory)
+    }
+
+    mutating func setOutfit(_ outfit: CatOutfit, for cat: CatVariant) {
+        if outfits == nil { outfits = [:] }
+        outfits?[cat.rawValue] = outfit
+    }
 
     var showBubbles: Bool = true
     var bubbleFilter: BubbleFilterMode = .all
@@ -166,6 +205,8 @@ struct AppSettings: Codable {
     var autoCheckUpdates: Bool = true
     var skippedUpdateVersion: String = ""
     var lastSettingsTab: Int = 0
+
+    init() {}
 
     mutating func clamp() {
         scale = min(max(scale, 0.5), 2.0)
@@ -295,14 +336,21 @@ struct DailyStatEntry: Codable {
 }
 
 final class TypingStatsTracker {
-    private static var statsURL: URL {
-        AppSettings.supportDirectory.appendingPathComponent("stats.json")
-    }
+    private static let activeWindow: TimeInterval = 12
+    private static let idleReset: TimeInterval = 300
+    private let statsURL: URL
+    private let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
     private var entries: [DailyStatEntry] = []
     private var recentPressTimestamps: [TimeInterval] = []
     private var elapsed: TimeInterval = 0
-    private var idleSeconds: TimeInterval = 0
+    private var idleSeconds = TypingStatsTracker.idleReset
     private var activeSessionSeconds: TimeInterval = 0
     private var saveTimer: TimeInterval = 0
     private var dirty = false
@@ -311,15 +359,13 @@ final class TypingStatsTracker {
 
     var onRestReminderTriggered: ((Int) -> Void)?
 
-    init() {
+    init(statsURL: URL = AppSettings.supportDirectory.appendingPathComponent("stats.json")) {
+        self.statsURL = statsURL
         load()
     }
 
     private func dateKey(for date: Date) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        df.locale = Locale(identifier: "en_US_POSIX")
-        return df.string(from: date)
+        dayFormatter.string(from: date)
     }
 
     var today: DailyStatEntry {
@@ -362,6 +408,7 @@ final class TypingStatsTracker {
 
     func recordPetInteraction() {
         idleSeconds = 0
+        if isReminderPending { acknowledgeRestReminder() }
         mutateToday { $0.petCount += 1 }
     }
 
@@ -371,6 +418,7 @@ final class TypingStatsTracker {
         entries.append(DailyStatEntry(dateKey: key))
         recentPressTimestamps.removeAll()
         currentWpm = 0
+        idleSeconds = Self.idleReset
         activeSessionSeconds = 0
         isReminderPending = false
         dirty = true
@@ -399,14 +447,17 @@ final class TypingStatsTracker {
     }
 
     func update(dt: TimeInterval, reminderEnabled: Bool, reminderMinutes: Int) {
+        guard dt.isFinite && dt > 0 else { return }
+        let activeTime = min(dt, max(0, Self.activeWindow - idleSeconds))
         elapsed += dt
         idleSeconds += dt
         recomputeWpm()
 
-        if idleSeconds < 12.0 {
-            activeSessionSeconds += dt
-            mutateToday { $0.activeSeconds += dt }
-        } else if idleSeconds >= 300.0 {
+        if activeTime > 0 {
+            activeSessionSeconds += activeTime
+            mutateToday { $0.activeSeconds += activeTime }
+        }
+        if idleSeconds >= Self.idleReset {
             activeSessionSeconds = 0
             isReminderPending = false
         }
@@ -439,7 +490,7 @@ final class TypingStatsTracker {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: TypingStatsTracker.statsURL),
+        guard let data = try? Data(contentsOf: statsURL),
               let decoded = try? JSONDecoder().decode([DailyStatEntry].self, from: data) else {
             return
         }
@@ -450,11 +501,14 @@ final class TypingStatsTracker {
     func flush() {
         saveTimer = 0
         guard dirty else { return }
-        dirty = false
         prune()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
-        guard let data = try? encoder.encode(entries) else { return }
-        try? data.write(to: TypingStatsTracker.statsURL, options: .atomic)
+        do {
+            try encoder.encode(entries).write(to: statsURL, options: .atomic)
+            dirty = false
+        } catch {
+            // Keep the pending changes for the next flush.
+        }
     }
 }

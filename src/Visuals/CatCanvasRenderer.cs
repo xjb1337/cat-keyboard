@@ -85,6 +85,8 @@ namespace CatKeyboard.Visuals
         private double _breathPhase;
         private double _idleSeconds;
         private bool _isSleeping;
+        public bool IsSleeping { get { return _isSleeping; } }
+        private double _nextScrollFlick;
         private double _sleepBlend;
         private double _wakeBounce;
         private double _wakeStrength;
@@ -183,7 +185,7 @@ namespace CatKeyboard.Visuals
 
         public bool UseCompactLegends { get; set; }
         public KeyboardThemeKind KeyboardTheme { get; set; }
-        public CatAccessoryKind Accessory { get; set; }
+        public Func<CatVariant, CatOutfit> OutfitForVariant { get; set; }
         public bool IsDayAmbient { get; set; }
         public StatsOverlayMode StatsOverlayMode { get; set; }
         public int TodayKeystrokes { get; set; }
@@ -407,9 +409,10 @@ namespace CatKeyboard.Visuals
             double ty = (normY - 0.5) * 2.0;
             if (Math.Abs(tx - _mouseTargetX) > 0.015 || Math.Abs(ty - _mouseTargetY) > 0.015)
             {
-                WakeUp();
                 _mouseTargetX = Clamp(tx, -1.0, 1.0);
                 _mouseTargetY = Clamp(ty, -1.0, 1.0);
+                if (_isSleeping) return;
+                WakeUp();
                 _mouseActivityTimer = 2.0;
             }
         }
@@ -455,7 +458,15 @@ namespace CatKeyboard.Visuals
 
         public void OnMouseWheel(int delta)
         {
-            WakeUp();
+            if (_isSleeping)
+            {
+                if (_elapsed >= _nextScrollFlick)
+                {
+                    if (delta > 0) _leftEarAngle = -8.0; else _rightEarAngle = 8.0;
+                    _nextScrollFlick = _elapsed + 0.65;
+                }
+                return;
+            }
             _mouseActivityTimer = 2.0;
             _mouseWheelGlow = 1.0;
             _mouseWheelNudge = delta > 0 ? -3.0 : 3.0;
@@ -513,12 +524,17 @@ namespace CatKeyboard.Visuals
             CatHoverZone zone = (_hoveredToolbarAction != WidgetToolbarAction.None)
                 ? CatHoverZone.None
                 : HitTestCatZone(localPt);
+            if (_isSleeping && moveDist < 1.2)
+            {
+                _hoverZone = CatHoverZone.None;
+                return;
+            }
             bool zoneChanged = (zone != _hoverZone);
             _hoverZone = zone;
 
             if (zone != CatHoverZone.None)
             {
-                WakeUp();
+                if (zoneChanged || moveDist > 1.2) WakeUp();
                 if (zone != CatHoverZone.AmbientBadge)
                 {
                     _mouseActivityTimer = Math.Min(_mouseActivityTimer, 0.08);
@@ -1051,7 +1067,7 @@ namespace CatKeyboard.Visuals
 
             if (_blinkProgress > 0.0)
             {
-                _blinkProgress -= dt * 7.0;
+                _blinkProgress -= dt * (_idleSeconds > 8.0 ? 2.4 : 5.0);
                 if (_blinkProgress < 0.0) _blinkProgress = 0.0;
             }
             else
@@ -1296,7 +1312,8 @@ namespace CatKeyboard.Visuals
             // 2. Illustrated Cat (5 distinct breeds + accessories)
             dc.PushOpacity(Clamp(catOpacity, 0.0, 1.0));
             dc.PushTransform(new TranslateTransform(catSlideX, catSlideY));
-            DrawIllustratedCat(dc, catPalette, renderedCatVariant, isWaving);
+            CatOutfit outfit = OutfitForVariant != null ? OutfitForVariant(renderedCatVariant) : new CatOutfit();
+            DrawIllustratedCat(dc, catPalette, renderedCatVariant, isWaving, outfit);
             dc.Pop();
             dc.Pop();
 
@@ -1403,13 +1420,28 @@ namespace CatKeyboard.Visuals
             dc.Pop();
         }
 
-        private void DrawIllustratedCat(DrawingContext dc, ThemePalette p, CatVariant variant, bool isWaving)
+        public DrawingImage CreateWardrobePortrait(CatVariant variant, CatOutfit outfit)
+        {
+            ThemePalette palette = ThemePalette.ForVariant(variant);
+            DrawingGroup drawing = new DrawingGroup();
+            using (DrawingContext dc = drawing.Open())
+            {
+                dc.DrawRectangle(Brushes.Transparent, null, new Rect(113, 91, 176, 151));
+                DrawIllustratedCat(dc, palette, variant, false, outfit);
+                DrawPaws(dc, palette, variant, false, 0);
+            }
+            DrawingImage image = new DrawingImage(drawing);
+            image.Freeze();
+            return image;
+        }
+
+        private void DrawIllustratedCat(DrawingContext dc, ThemePalette p, CatVariant variant, bool isWaving, CatOutfit outfit)
         {
             bool isDarkCoat = CatCatalog.IsDarkMood(variant);
             bool isChubby = (variant == CatVariant.Black || variant == CatVariant.Orange);
 
             double breath = Math.Sin(_breathPhase) * (2.0 - _sleepBlend * 0.5);
-            double sleepDipY = _sleepBlend * 7.5;
+            double sleepDipY = _sleepBlend * 11.0;
             double wakeT = 1.0 - _wakeBounce;
             double wakeWave = (_wakeBounce > 0.0) ? Math.Sin(wakeT * Math.PI) : 0.0;
             double wakePopY = -(wakeWave * wakeWave) * 3.2 * _wakeStrength;
@@ -1418,14 +1450,14 @@ namespace CatKeyboard.Visuals
             double purrShiverX = (_petIntensity > 0.12) ? Math.Sin(_elapsed * 32.0) * _petIntensity * 0.75 : 0.0;
             double purrShiverY = (_petIntensity > 0.12) ? Math.Cos(_elapsed * 26.0) * _petIntensity * 0.45 : 0.0;
 
-            double cx = 202.0 + _headLeanX + purrShiverX;
+            double cx = 202.0 - _sleepBlend * 5.0 + _headLeanX + purrShiverX;
             double cy = 176.0 + breath + sleepDipY + wakePopY + typingBounce + _headLeanY + purrShiverY;
 
             double cursorTilt = _cursorNearBlend * _cursorGazeX * 3.4
                 + (_cheekSquishRight - _cheekSquishLeft) * 6.5
                 + Math.Sin(_elapsed * 4.5) * _petIntensity * 2.8;
             double mouseTilt = -(_mouseCurrX * _mouseModeBlend * 2.6);
-            double headTilt = Math.Sin(_elapsed * 0.9) * 1.0 + _sleepBlend * 4.0 + Lerp(mouseTilt, cursorTilt, _cursorNearBlend);
+            double headTilt = Math.Sin(_elapsed * 0.9) + _sleepBlend * 9.0 + Lerp(mouseTilt, cursorTilt, _cursorNearBlend);
 
             LinearGradientBrush furBrush = new LinearGradientBrush(p.FurLight, p.FurBase, 90.0);
             Brush leftEarBrush = new SolidColorBrush(p.EarOuter);
@@ -1489,17 +1521,11 @@ namespace CatKeyboard.Visuals
                 dc.DrawEllipse(creamBib, null, new Point(cx, cy + 16.0), 26.0, 16.0);
                 dc.DrawEllipse(creamBib, null, new Point(cx, cy + 48.0), 32.0, 24.0);
 
-                // Forehead classic tabby stripes + cheek stripes
+                // Forehead tabby stripes
                 Pen stripePen = CreatePen(Color.FromArgb(205, 186, 94, 32), 4.0);
                 dc.DrawLine(stripePen, new Point(cx, cy - 34.0), new Point(cx, cy - 20.0));
                 dc.DrawLine(stripePen, new Point(cx - 11.0, cy - 31.0), new Point(cx - 7.5, cy - 19.0));
                 dc.DrawLine(stripePen, new Point(cx + 11.0, cy - 31.0), new Point(cx + 7.5, cy - 19.0));
-
-                Pen cheekStripe = CreatePen(Color.FromArgb(175, 192, 98, 36), 3.2);
-                dc.DrawLine(cheekStripe, new Point(cx - 58.0, cy + 2.0), new Point(cx - 43.0, cy + 4.5));
-                dc.DrawLine(cheekStripe, new Point(cx - 56.0, cy + 11.0), new Point(cx - 42.0, cy + 12.0));
-                dc.DrawLine(cheekStripe, new Point(cx + 58.0, cy + 2.0), new Point(cx + 43.0, cy + 4.5));
-                dc.DrawLine(cheekStripe, new Point(cx + 56.0, cy + 11.0), new Point(cx + 42.0, cy + 12.0));
             }
             else if (variant == CatVariant.Tuxedo)
             {
@@ -1596,12 +1622,29 @@ namespace CatKeyboard.Visuals
             dc.DrawLine(whiskerPen, new Point(cx + wx - 1, cy + 8), new Point(cx + wx + 18, cy + 8 - rwWig * 0.7));
             dc.DrawLine(whiskerPen, new Point(cx + wx - 2, cy + 14), new Point(cx + wx + 15, cy + 17 + rwWig));
 
-            // Optional Cat Accessories (move seamlessly inside head transform!)
-            if (Accessory != CatAccessoryKind.None)
-            {
-                DrawAccessory(dc, cx, cy, p, isChubby, Accessory);
-            }
+            if (_sleepBlend > 0.10) DrawCurledTail(dc, cx, cy, p);
 
+            if (outfit.Bow) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.BowTie);
+            if (outfit.Glasses) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.RoundGlasses);
+            if (outfit.Head == HeadwearKind.Headphones) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.Headphones);
+            if (outfit.Head == HeadwearKind.MiniCrown) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.MiniCrown);
+
+            dc.Pop();
+        }
+
+        private void DrawCurledTail(DrawingContext dc, double cx, double cy, ThemePalette p)
+        {
+            double curl = SmoothStep(0.10, 0.90, _sleepBlend);
+            double tipY = cy + 37 - 22 * curl;
+            PathFigure curve = new PathFigure(new Point(cx + 50, cy + 39), new PathSegment[] {
+                new BezierSegment(new Point(cx + 55, cy + 61), new Point(cx - 37, cy + 65), new Point(cx - 30, cy + 40), true),
+                new QuadraticBezierSegment(new Point(cx - 27, tipY + 1), new Point(cx - 7, tipY), true)
+            }, false);
+            PathGeometry tail = new PathGeometry(new PathFigure[] { curve });
+            dc.PushOpacity(curl);
+            dc.DrawGeometry(null, CreatePen(p.Outline, 16), tail);
+            dc.DrawGeometry(null, CreatePen(p.FurShadow, 11), tail);
+            DrawArcCurve(dc, CreatePen(p.PawTip, 10), cx - 17, tipY + 2.4, cx - 11, tipY, cx - 7, tipY);
             dc.Pop();
         }
 
@@ -1759,8 +1802,8 @@ namespace CatKeyboard.Visuals
 
             bool boopScrunch = _noseBoopTimer > 0.22;
             bool happyArc = isWaving || _excitement > 0.65 || _petIntensity > 0.36;
-            bool sleeping = _sleepBlend > 0.55;
-            bool blinking = _blinkProgress > 0.28;
+            bool sleeping = _sleepBlend > 0.85;
+            double closure = Math.Max(Math.Sin(Math.PI * _blinkProgress), SmoothStep(0.05, 0.85, _sleepBlend));
 
             Color arcCol = (variant == CatVariant.White || variant == CatVariant.Tuxedo)
                 ? Color.FromRgb(236, 218, 200)
@@ -1792,7 +1835,7 @@ namespace CatKeyboard.Visuals
                 return;
             }
 
-            if (blinking)
+            if (closure > 0.96)
             {
                 dc.DrawLine(eyeArcPen, new Point(cx - eyeOffsetX - 7, cy + 1), new Point(cx - eyeOffsetX + 7, cy + 1));
                 dc.DrawLine(eyeArcPen, new Point(cx + eyeOffsetX - 7, cy + 1), new Point(cx + eyeOffsetX + 7, cy + 1));
@@ -1806,6 +1849,7 @@ namespace CatKeyboard.Visuals
             double rx = isChubby ? 8.2 : 7.6;
             double ry = isChubby ? 8.4 : 7.5;
 
+            dc.PushTransform(new ScaleTransform(1.0, 1.0 - closure * 0.92, cx, cy + 1));
             for (int side = -1; side <= 1; side += 2)
             {
                 double ex = cx + side * eyeOffsetX + lookX * 0.65;
@@ -1825,6 +1869,7 @@ namespace CatKeyboard.Visuals
                     DrawFourPointStar(dc, new Point(ex + 2.4, ey - 3.0), 2.6 * sparkleLevel, Colors.White);
                 }
             }
+            dc.Pop();
         }
 
         private void DrawMouth(DrawingContext dc, double cx, double cy, ThemePalette p, bool isWaving)
@@ -2018,8 +2063,8 @@ namespace CatKeyboard.Visuals
             double catRightKeyY = KbY + KbPadY + (1.0 - _rightTargetNormY) * (KbH - KbPadY * 2.0);
 
             double rightHighFivePop = Math.Sin(_highFiveRightTimer * Math.PI) * 14.0;
-            double rightRaisedX = 136.0 - _pawGreetRight * 8.0;
-            double rightRaisedY = 210.0 + breath - _pawGreetRight * 13.0 - rightHighFivePop;
+            double rightRaisedX = 136.0 + _sleepBlend * 38.0 - _pawGreetRight * 8.0;
+            double rightRaisedY = 210.0 + _sleepBlend * 10.0 + breath - _pawGreetRight * 13.0 - rightHighFivePop;
 
             if (isWaving)
             {
@@ -2042,7 +2087,8 @@ namespace CatKeyboard.Visuals
                 double rRot = Lerp(kbRot, mouseRot, _mouseModeBlend);
                 bool showRightBeans = (_mouseModeBlend < 0.35 && _rightPawDown < 0.45) || _pawGreetRight > 0.35;
 
-                DrawSinglePaw(dc, rx, ry, rRot, p, isDarkCoat, showRightBeans);
+                DrawSinglePaw(dc, rx, ry, rRot, p, isDarkCoat, showRightBeans && _sleepBlend < 0.55,
+                    Lerp(_rightPawDown, _mouseClickPress, _mouseModeBlend));
 
                 if (_rightSparkTimer > 0.0)
                 {
@@ -2058,13 +2104,13 @@ namespace CatKeyboard.Visuals
             }
 
             double leftHighFivePop = Math.Sin(_highFiveLeftTimer * Math.PI) * 14.0;
-            double leftRaisedX = 266.0 + _pawGreetLeft * 8.0;
-            double leftRaisedY = 208.0 + breath - _pawGreetLeft * 13.0 - leftHighFivePop;
+            double leftRaisedX = 266.0 - _sleepBlend * 43.0 + _pawGreetLeft * 8.0;
+            double leftRaisedY = 208.0 + _sleepBlend * 11.0 + breath - _pawGreetLeft * 13.0 - leftHighFivePop;
 
             double lx = Lerp(leftRaisedX, catLeftKeyX, _leftPawDown);
             double ly = Lerp(leftRaisedY, catLeftKeyY, _leftPawDown);
             double lRot = Lerp(18.0 + _pawGreetLeft * 14.0 - Math.Sin(_elapsed * 12.0) * _pawGreetLeft * 6.0, -6.0, _leftPawDown);
-            DrawSinglePaw(dc, lx, ly, lRot, p, isDarkCoat, _leftPawDown < 0.45 || _pawGreetLeft > 0.35);
+            DrawSinglePaw(dc, lx, ly, lRot, p, isDarkCoat, (_leftPawDown < 0.45 || _pawGreetLeft > 0.35) && _sleepBlend < 0.55, _leftPawDown);
 
             if (_leftSparkTimer > 0.0)
             {
@@ -2074,9 +2120,10 @@ namespace CatKeyboard.Visuals
             }
         }
 
-        private void DrawSinglePaw(DrawingContext dc, double cx, double cy, double angle, ThemePalette p, bool isDarkCoat, bool showBeans)
+        private void DrawSinglePaw(DrawingContext dc, double cx, double cy, double angle, ThemePalette p, bool isDarkCoat, bool showBeans, double press = 0)
         {
             dc.PushTransform(new RotateTransform(angle, cx, cy));
+            dc.PushTransform(new ScaleTransform(1 + 0.09 * press, 1 - 0.16 * press, cx, cy + 10));
 
             LinearGradientBrush pawBrush = new LinearGradientBrush(p.PawTip, p.PawWrist, showBeans ? 90.0 : 270.0);
             Pen outline = CreatePen(p.Outline, 2.8);
@@ -2103,6 +2150,7 @@ namespace CatKeyboard.Visuals
                 dc.DrawLine(dimple, new Point(cx + 4.8, cy + 6.5), new Point(cx + 4.8, cy + 11.2));
             }
 
+            dc.Pop();
             dc.Pop();
         }
 

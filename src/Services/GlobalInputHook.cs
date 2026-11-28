@@ -28,6 +28,24 @@ namespace CatKeyboard.Services
     {
         public InputEventKind Kind;
         public int VkCode;
+        public int ScanCode;
+        public bool IsExtended;
+        public int PhysicalKey
+        {
+            get
+            {
+                if (ProtectedKey) return 0;
+                if ((ScanCode & 255) != 0) return (ScanCode & 255) | (IsExtended ? 256 : 0);
+                // Some injected events have no hardware scan code.
+                switch (VkCode)
+                {
+                    case 0x20: return 0x39;
+                    case 0x0D: return IsExtended ? 0x11C : 0x1C;
+                    case 0x08: return 0x0E;
+                    default: return 512 + (VkCode & 255);
+                }
+            }
+        }
         public bool ProtectedKey;
         public bool Ctrl;
         public bool Alt;
@@ -135,6 +153,8 @@ namespace CatKeyboard.Services
                         {
                             Kind = isDown ? InputEventKind.KeyDown : InputEventKind.KeyUp,
                             VkCode = protect ? 0 : vk,
+                            ScanCode = protect ? 0 : (int)info.scanCode,
+                            IsExtended = !protect && (info.flags & 1) != 0,
                             ProtectedKey = protect,
                             Ctrl = _lCtrl || _rCtrl,
                             Alt = _lAlt || _rAlt,

@@ -92,6 +92,9 @@ namespace CatKeyboard.Services
         private readonly Dictionary<CatSoundEffect, float[]> _clips = new Dictionary<CatSoundEffect, float[]>();
         private readonly float[][] _profileTapClips = new float[5][];
         private readonly float[][] _profileSpaceClips = new float[5][];
+        private readonly Dictionary<int, float[]> _keyClips = new Dictionary<int, float[]>();
+        private readonly int[] _strikeLevels = { -3, -2, -1, 0, 1, 2, 3 };
+        private int _strikeIndex = 7;
         private readonly List<ActiveVoice> _voices = new List<ActiveVoice>(MaxVoices);
         private readonly Random _rng = new Random();
 
@@ -151,27 +154,88 @@ namespace CatKeyboard.Services
             }
         }
 
-        public void PlayKey(bool isSpace)
+        public void PlayKey(int physicalKey)
         {
-            PlayKeyForProfile(SoundProfile, isSpace);
+            PlayKeyForProfile(SoundProfile, physicalKey);
         }
+
+        public void PlayKey(bool isSpace) { PlayKey(isSpace ? 0x39 : 0x1E); }
 
         public void PlayKeyForProfile(SoundProfileKind profile, bool isSpace)
         {
-            if (!_enabled || _disposed || _masterVolume <= 0.01f) return;
+            PlayKeyForProfile(profile, isSpace ? 0x39 : 0x1E);
+        }
 
+        private void PlayKeyForProfile(SoundProfileKind profile, int key)
+        {
+            if (!_enabled || _disposed || _masterVolume <= 0.01f) return;
             int idx = (int)profile;
             if (idx < 0 || idx >= _profileTapClips.Length) idx = 0;
-            float[] clip = isSpace ? _profileSpaceClips[idx] : _profileTapClips[idx];
-            if (clip == null) return;
+            key &= 1023;
+            float[] clip = GetKeyClip(idx, key);
+            float gain = profile == SoundProfileKind.Silent ? 0.43f : 0.70f;
+            EnqueueVoice(clip, 1.0, gain * NextStrikeGain());
+        }
 
-            double pitch = isSpace
-                ? (0.96 + _rng.NextDouble() * 0.08)
-                : (0.92 + _rng.NextDouble() * 0.18);
-            float gain = isSpace ? 0.80f : 0.72f;
-            if (profile == SoundProfileKind.Silent) gain *= 0.62f;
+        private float[] GetKeyClip(int profile, int key)
+        {
+            int cacheKey = profile * 1024 + key;
+            float[] clip;
+            if (_keyClips.TryGetValue(cacheKey, out clip)) return clip;
 
-            EnqueueVoice(clip, pitch, gain);
+            bool wide = key == 0x39 || key == 0x1C || key == 0x11C;
+            float[] source = wide ? _profileSpaceClips[profile] : _profileTapClips[profile];
+            double pitch = 0.90 + (key * 37 % 101) * 0.0022;
+            double brightness = -0.30 + (key * 53 % 97) * 0.007;
+            // Anchor the home row and large keys to the auditioned sound, in physical scan-code order.
+            switch (key)
+            {
+                case 0x1E: pitch = 0.976; brightness = 0.08; break; // A
+                case 0x1F: pitch = 1.012; brightness = 0.06; break; // S
+                case 0x20: pitch = 1.032; brightness = 0.02; break; // D
+                case 0x21: pitch = 0.991; brightness = 0.09; break; // F
+                case 0x39: pitch = 0.930; brightness = -0.06; break; // spacebar
+                case 0x1C: pitch = 1.195; brightness = 0.18; break; // return
+                case 0x11C: pitch = 1.25; brightness = 0.24; break; // keypad enter
+                case 0x0E: pitch = 0.993; brightness = 0.16; break; // backspace
+            }
+            clip = new float[(int)((source.Length - 1) / pitch) + 1];
+            double low = 0.0;
+            double damping = key == 0x0E ? Math.Exp(-14.0 / SampleRate) : 1.0;
+            double envelope = 1.0;
+            for (int i = 0; i < clip.Length - 1; i++)
+            {
+                double pos = i * pitch;
+                int j = (int)pos;
+                double sample = source[j] + (source[j + 1] - source[j]) * (pos - j);
+                low += 0.24 * (sample - low);
+                clip[i] = (float)((sample + brightness * (sample - low)) * envelope);
+                envelope *= damping;
+            }
+            _keyClips[cacheKey] = clip;
+            return clip;
+        }
+
+        private float NextStrikeGain()
+        {
+            if (_strikeIndex == _strikeLevels.Length)
+            {
+                int last = _strikeLevels[_strikeIndex - 1];
+                for (int i = _strikeIndex - 1; i > 0; i--)
+                {
+                    int j = _rng.Next(i + 1);
+                    int tmp = _strikeLevels[i];
+                    _strikeLevels[i] = _strikeLevels[j];
+                    _strikeLevels[j] = tmp;
+                }
+                if (_strikeLevels[0] == last)
+                {
+                    _strikeLevels[0] = _strikeLevels[1];
+                    _strikeLevels[1] = last;
+                }
+                _strikeIndex = 0;
+            }
+            return (float)Math.Pow(10.0, _strikeLevels[_strikeIndex++] / 20.0);
         }
 
         public void Play(CatSoundEffect effect)

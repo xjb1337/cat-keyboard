@@ -8,7 +8,7 @@ BUILD_DIR="$ROOT_DIR/.build"
 DIST_DIR="$REPO_DIR/dist"
 APP_BUNDLE="$DIST_DIR/CatKeyboard.app"
 ZIP_OUT="$DIST_DIR/CatKeyboard-macOS.zip"
-VERSION="2.1.0"
+VERSION="2.2.0"
 
 rm -rf "$BUILD_DIR" "$APP_BUNDLE" "$ZIP_OUT"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"

@@ -1,5 +1,14 @@
 import AppKit
 
+private final class SettingsPanel: NSWindow {
+    var onLocalKeyDown: ((NSEvent) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown { onLocalKeyDown?(event) }
+        super.sendEvent(event)
+    }
+}
+
 final class SettingsWindowController: NSWindowController {
     private var getSettings: () -> AppSettings
     private var updateSettings: ((inout AppSettings) -> Void) -> Void
@@ -10,6 +19,7 @@ final class SettingsWindowController: NSWindowController {
     var onResetPosition: (() -> Void)?
     var onPreviewSound: (() -> Void)?
     var onPreviewSoundProfile: ((SoundProfileKind) -> Void)?
+    var onLocalAuditionKey: ((Int) -> Void)?
     var onRequestAppExit: (() -> Void)?
     var onRequestAccessibility: (() -> Void)?
 
@@ -31,7 +41,12 @@ final class SettingsWindowController: NSWindowController {
 
     // Tab 1
     private var kbThemePop: NSPopUpButton!
-    private var accessoryPop: NSPopUpButton!
+    private let portraitRenderer = CatCanvasView(frame: .zero)
+    private let outfitPortrait = NSImageView()
+    private var wardrobeCat: NSPopUpButton!
+    private var glassesSwitch: NSButton!
+    private var bowSwitch: NSButton!
+    private var headwear: NSSegmentedControl!
     private var scaleSlider: NSSlider!
     private var scaleLabel: NSTextField!
     private var opacitySlider: NSSlider!
@@ -50,6 +65,11 @@ final class SettingsWindowController: NSWindowController {
     private var volumeSlider: NSSlider!
     private var volumeLabel: NSTextField!
     private var soundProfilePop: NSPopUpButton!
+    private let auditionField = NSTextField()
+    var isAuditioning: Bool {
+        guard currentTabIndex == 3, window?.isKeyWindow == true, let editor = auditionField.currentEditor() else { return false }
+        return window?.firstResponder === editor
+    }
     private var soundTypingSwitch: NSSwitch!
     private var soundInteractSwitch: NSSwitch!
 
@@ -90,7 +110,7 @@ final class SettingsWindowController: NSWindowController {
         self.activeCat = activeCat
         self.cachedRelease = initialRelease
 
-        let win = NSWindow(
+        let win = SettingsPanel(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 530),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
@@ -102,6 +122,10 @@ final class SettingsWindowController: NSWindowController {
         win.level = .floating
         super.init(window: win)
 
+        win.onLocalKeyDown = { [weak self] event in
+            guard let self = self, self.isAuditioning else { return }
+            self.onLocalAuditionKey?(Int(event.keyCode))
+        }
         buildUI()
         syncActiveCat(activeCat)
         refreshFromSettings()
@@ -245,6 +269,13 @@ final class SettingsWindowController: NSWindowController {
     private func buildCatShiftPage() -> NSView {
         let stack = makePageStack()
 
+        let shortcuts = NSStackView(views: [
+            NSButton(title: "猫咪衣橱", target: self, action: #selector(openWardrobe)),
+            NSButton(title: "试敲音效", target: self, action: #selector(openAudition))
+        ])
+        shortcuts.spacing = 8
+        stack.addArrangedSubview(shortcuts)
+
         shiftModeSeg = NSSegmentedControl(labels: ["昼夜自动换岗", "固定单只猫猫"], trackingMode: .selectOne, target: self, action: #selector(onShiftModeChanged))
         stack.addArrangedSubview(makeRow("换岗模式", control: shiftModeSeg))
 
@@ -273,16 +304,35 @@ final class SettingsWindowController: NSWindowController {
 
     private func buildAppearancePage() -> NSView {
         let stack = makePageStack()
+        stack.addArrangedSubview(makeSectionHeader("猫咪衣橱"))
+        wardrobeCat = makeBreedPopup(action: #selector(refreshWardrobe))
+        wardrobeCat.selectItem(at: activeCat.rawValue)
+        wardrobeCat.setAccessibilityLabel("试穿猫咪")
+        stack.addArrangedSubview(makeRow("试穿猫咪", control: wardrobeCat))
+
+        let choices = NSStackView()
+        choices.orientation = .vertical
+        choices.alignment = .leading
+        choices.spacing = 10
+        glassesSwitch = NSButton(checkboxWithTitle: "圆框眼镜", target: self, action: #selector(onOutfitChanged))
+        bowSwitch = NSButton(checkboxWithTitle: "蝴蝶结", target: self, action: #selector(onOutfitChanged))
+        choices.addArrangedSubview(NSStackView(views: [glassesSwitch, bowSwitch]))
+        choices.addArrangedSubview(makeLabel("头饰", size: 12, bold: false, secondary: true))
+        headwear = NSSegmentedControl(labels: ["不戴", "耳机", "皇冠"], trackingMode: .selectOne,
+                                     target: self, action: #selector(onOutfitChanged))
+        headwear.setAccessibilityLabel("头饰")
+        choices.addArrangedSubview(headwear)
+        outfitPortrait.imageScaling = .scaleProportionallyUpOrDown
+        outfitPortrait.widthAnchor.constraint(equalToConstant: 142).isActive = true
+        outfitPortrait.heightAnchor.constraint(equalToConstant: 122).isActive = true
+        let fitting = NSStackView(views: [outfitPortrait, choices])
+        fitting.spacing = 24
+        stack.addArrangedSubview(fitting)
 
         kbThemePop = NSPopUpButton()
         for t in KeyboardThemeKind.allCases { kbThemePop.addItem(withTitle: t.displayName) }
         kbThemePop.target = self; kbThemePop.action = #selector(onAppearanceChanged)
         stack.addArrangedSubview(makeRow("键盘配色", control: kbThemePop))
-
-        accessoryPop = NSPopUpButton()
-        for a in CatAccessoryKind.allCases { accessoryPop.addItem(withTitle: a.displayName) }
-        accessoryPop.target = self; accessoryPop.action = #selector(onAppearanceChanged)
-        stack.addArrangedSubview(makeRow("猫猫配饰", control: accessoryPop))
 
         scaleSlider = NSSlider(value: 1.0, minValue: 0.5, maxValue: 2.0, target: self, action: #selector(onSliderChanged))
         scaleLabel = makeLabel("100%", size: 12, bold: true)
@@ -331,6 +381,10 @@ final class SettingsWindowController: NSWindowController {
         for p in SoundProfileKind.allCases { soundProfilePop.addItem(withTitle: p.displayName) }
         soundProfilePop.target = self; soundProfilePop.action = #selector(onSoundProfileChanged)
         stack.addArrangedSubview(makeRow("键盘轴体音色", control: soundProfilePop))
+        auditionField.placeholderString = "在这里试敲"
+        auditionField.setAccessibilityLabel("试敲区")
+        auditionField.widthAnchor.constraint(equalToConstant: 222).isActive = true
+        stack.addArrangedSubview(makeRow("试敲区", control: auditionField))
 
         soundTypingSwitch = makeSwitch(action: #selector(onSoundChanged))
         stack.addArrangedSubview(makeRow("键鼠敲击音效", control: soundTypingSwitch))
@@ -460,7 +514,7 @@ final class SettingsWindowController: NSWindowController {
         nightMinPop.selectItem(at: s.nightStartMinute)
 
         kbThemePop.selectItem(at: s.keyboardTheme.rawValue)
-        accessoryPop.selectItem(at: s.accessory.rawValue)
+        refreshWardrobe()
         scaleSlider.doubleValue = s.scale
         scaleLabel.stringValue = "\(Int(round(s.scale * 100)))%"
         opacitySlider.doubleValue = s.opacity
@@ -474,6 +528,7 @@ final class SettingsWindowController: NSWindowController {
         privacyStyleSeg.selectedSegment = s.privacyMaskStyle.rawValue
 
         soundEnabledSwitch.state = s.soundEnabled ? .on : .off
+        auditionField.isEnabled = s.soundEnabled
         volumeSlider.doubleValue = s.soundVolume
         volumeLabel.stringValue = "\(Int(round(s.soundVolume * 100)))%"
         soundProfilePop.selectItem(at: s.soundProfile.rawValue)
@@ -559,10 +614,38 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func onPreviewHandoverClick() { onPreviewHandover?() }
 
+    @objc private func openWardrobe() { selectTab(1, persist: true) }
+
+    @objc private func openAudition() {
+        selectTab(3, persist: true)
+        if auditionField.isEnabled { window?.makeFirstResponder(auditionField) }
+    }
+
+    private var fittingCat: CatVariant {
+        CatVariant(rawValue: wardrobeCat.indexOfSelectedItem) ?? activeCat
+    }
+
+    @objc private func refreshWardrobe() {
+        let cat = fittingCat
+        let outfit = getSettings().outfit(for: cat)
+        glassesSwitch.state = outfit.glasses ? .on : .off
+        bowSwitch.state = outfit.bow ? .on : .off
+        headwear.selectedSegment = outfit.head.rawValue
+        outfitPortrait.image = portraitRenderer.wardrobePortrait(for: cat, outfit: outfit)
+        outfitPortrait.setAccessibilityLabel(cat.displayName + "试穿预览")
+    }
+
+    @objc private func onOutfitChanged() {
+        let outfit = CatOutfit(glasses: glassesSwitch.state == .on, bow: bowSwitch.state == .on,
+                              head: HeadwearKind(rawValue: headwear.selectedSegment) ?? .none)
+        let cat = fittingCat
+        updateSettings { $0.setOutfit(outfit, for: cat) }
+        refreshWardrobe()
+    }
+
     @objc private func onAppearanceChanged() {
         updateSettings {
             $0.keyboardTheme = KeyboardThemeKind(rawValue: self.kbThemePop.indexOfSelectedItem) ?? .auto
-            $0.accessory = CatAccessoryKind(rawValue: self.accessoryPop.indexOfSelectedItem) ?? .none
         }
     }
 
@@ -589,6 +672,7 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func onSoundChanged() {
+        auditionField.isEnabled = soundEnabledSwitch.state == .on
         updateSettings {
             $0.soundEnabled = (self.soundEnabledSwitch.state == .on)
             $0.soundTyping = (self.soundTypingSwitch.state == .on)

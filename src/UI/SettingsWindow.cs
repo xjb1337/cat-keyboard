@@ -59,7 +59,13 @@ namespace CatKeyboard.UI
 
         // Tab 1: Appearance & Dress-up
         private readonly List<Border> _kbThemeCards = new List<Border>();
-        private readonly List<Border> _accessoryCards = new List<Border>();
+        private readonly CatCanvasRenderer _portraitRenderer = new CatCanvasRenderer();
+        private ComboBox _wardrobeCat;
+        private Image _outfitPortrait;
+        private CheckBox _glasses;
+        private CheckBox _bow;
+        private bool _syncingOutfit;
+        private readonly RadioButton[] _headwear = new RadioButton[3];
         private Slider _scaleSlider;
         private TextBlock _scaleValueText;
         private Slider _opacitySlider;
@@ -75,11 +81,17 @@ namespace CatKeyboard.UI
 
         // Tab 3: Sound & Switches
         private CheckBox _soundEnabledToggle;
-        private readonly List<Border> _soundProfileCards = new List<Border>();
+        private readonly List<RadioButton> _soundProfiles = new List<RadioButton>();
         private CheckBox _soundTypingToggle;
         private CheckBox _soundInteractToggle;
         private Slider _volumeSlider;
         private TextBlock _volumeValueText;
+        private TextBox _auditionField;
+
+        public bool IsAuditioning
+        {
+            get { return _activeTabIndex == 3 && _auditionField.IsKeyboardFocusWithin; }
+        }
 
         // Tab 4: Stats & Companion
         private TextBlock _statKeysText;
@@ -361,6 +373,14 @@ namespace CatKeyboard.UI
                 };
                 label.SetResourceReference(TextBlock.ForegroundProperty, "TextBody");
                 item.Child = label;
+                item.Focusable = true;
+                AutomationProperties.SetName(item, navTitles[i]);
+                item.KeyDown += delegate(object sender, KeyEventArgs e)
+                {
+                    if (e.Key != Key.Enter && e.Key != Key.Space) return;
+                    SelectTab(idx);
+                    e.Handled = true;
+                };
                 item.MouseLeftButtonUp += delegate { SelectTab(idx); };
                 _navButtons.Add(item);
                 _navLabels.Add(label);
@@ -470,6 +490,23 @@ namespace CatKeyboard.UI
         private UIElement BuildCatShiftPage()
         {
             StackPanel stack = new StackPanel();
+
+            WrapPanel shortcuts = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            Button wardrobe = CreateStyledButton("猫咪衣橱", false);
+            wardrobe.Margin = new Thickness(0, 0, 8, 0);
+            wardrobe.Click += delegate { SelectTab(1); };
+            Button sounds = CreateStyledButton("试敲音效", false);
+            sounds.Click += delegate
+            {
+                SelectTab(3);
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate
+                {
+                    if (_activeTabIndex == 3 && _auditionField.IsEnabled) _auditionField.Focus();
+                }));
+            };
+            shortcuts.Children.Add(wardrobe);
+            shortcuts.Children.Add(sounds);
+            stack.Children.Add(shortcuts);
 
             // Mode segmented card
             StackPanel modeContent = new StackPanel();
@@ -591,6 +628,7 @@ namespace CatKeyboard.UI
         private UIElement BuildAppearancePage()
         {
             StackPanel stack = new StackPanel();
+            stack.Children.Add(BuildWardrobeCard());
 
             // Keyboard Theme Swatches
             StackPanel kbContent = new StackPanel();
@@ -645,44 +683,6 @@ namespace CatKeyboard.UI
             kbContent.Children.Add(kbWrap);
             stack.Children.Add(MakeCard(kbContent));
 
-            // Accessories
-            StackPanel accContent = new StackPanel();
-            accContent.Children.Add(MakeCardTitle("猫猫配饰"));
-            WrapPanel accWrap = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
-            CatAccessoryKind[] accs = new CatAccessoryKind[]
-            {
-                CatAccessoryKind.None,
-                CatAccessoryKind.RoundGlasses,
-                CatAccessoryKind.BowTie,
-                CatAccessoryKind.Headphones,
-                CatAccessoryKind.MiniCrown
-            };
-            for (int i = 0; i < accs.Length; i++)
-            {
-                CatAccessoryKind a = accs[i];
-                Border card = new Border
-                {
-                    CornerRadius = new CornerRadius(8),
-                    BorderThickness = new Thickness(1.5),
-                    Padding = new Thickness(12, 7, 12, 7),
-                    Margin = new Thickness(0, 0, 8, 8),
-                    Cursor = Cursors.Hand,
-                    Tag = a
-                };
-                TextBlock txt = new TextBlock { Text = CatCatalog.GetAccessoryName(a), FontSize = 12.5 };
-                txt.SetResourceReference(TextBlock.ForegroundProperty, "TextInk");
-                card.Child = txt;
-                card.MouseLeftButtonUp += delegate
-                {
-                    _settings.Accessory = a;
-                    OnSettingMutated();
-                };
-                _accessoryCards.Add(card);
-                accWrap.Children.Add(card);
-            }
-            accContent.Children.Add(accWrap);
-            stack.Children.Add(MakeCard(accContent));
-
             // Scale & Opacity
             StackPanel sizeContent = new StackPanel();
             _scaleValueText = MakeValueTag();
@@ -697,6 +697,83 @@ namespace CatKeyboard.UI
             stack.Children.Add(MakeCard(sizeContent));
 
             return stack;
+        }
+
+        private Border BuildWardrobeCard()
+        {
+            StackPanel card = new StackPanel();
+            card.Children.Add(MakeCardTitle("猫咪衣橱"));
+            DockPanel fitting = new DockPanel();
+            _outfitPortrait = new Image { Width = 136, Height = 120, Margin = new Thickness(0, 0, 16, 0) };
+            DockPanel.SetDock(_outfitPortrait, Dock.Left);
+            fitting.Children.Add(_outfitPortrait);
+
+            StackPanel choices = new StackPanel();
+            _wardrobeCat = new ComboBox { MinWidth = 96 };
+            foreach (CatVariant cat in CatCatalog.AllBreeds) _wardrobeCat.Items.Add(CatCatalog.GetDisplayName(cat));
+            _wardrobeCat.SelectedIndex = (int)_activeCat;
+            choices.Children.Add(MakeSettingRow("试穿猫咪", _wardrobeCat));
+
+            WrapPanel accessories = new WrapPanel { Margin = new Thickness(0, 6, 0, 4) };
+            _glasses = new CheckBox { Content = "圆框眼镜", Margin = new Thickness(0, 0, 14, 4) };
+            _bow = new CheckBox { Content = "蝴蝶结" };
+            foreach (CheckBox toggle in new CheckBox[] { _glasses, _bow })
+            {
+                toggle.SetResourceReference(Control.ForegroundProperty, "TextInk");
+                toggle.Checked += OnOutfitChanged;
+                toggle.Unchecked += OnOutfitChanged;
+                accessories.Children.Add(toggle);
+            }
+            choices.Children.Add(accessories);
+            TextBlock headLabel = new TextBlock { Text = "头饰", Margin = new Thickness(0, 4, 0, 4) };
+            headLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            choices.Children.Add(headLabel);
+            WrapPanel heads = new WrapPanel();
+            string[] names = { "不戴", "耳机", "皇冠" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                RadioButton option = new RadioButton {
+                    GroupName = "Headwear", Content = names[i], Margin = new Thickness(0, 0, 10, 4)
+                };
+                option.SetResourceReference(Control.ForegroundProperty, "TextInk");
+                option.Checked += OnOutfitChanged;
+                _headwear[i] = option;
+                heads.Children.Add(option);
+            }
+            choices.Children.Add(heads);
+            fitting.Children.Add(choices);
+            card.Children.Add(fitting);
+            _wardrobeCat.SelectionChanged += delegate { RefreshWardrobe(); };
+            return MakeCard(card);
+        }
+
+        private void OnOutfitChanged(object sender, RoutedEventArgs e)
+        {
+            if (_initializing || _syncingOutfit) return;
+            CatVariant cat = (CatVariant)_wardrobeCat.SelectedIndex;
+            _settings.SetOutfit(cat, new CatOutfit {
+                Glasses = _glasses.IsChecked == true, Bow = _bow.IsChecked == true,
+                Head = _headwear[1].IsChecked == true ? HeadwearKind.Headphones :
+                    _headwear[2].IsChecked == true ? HeadwearKind.MiniCrown : HeadwearKind.None
+            });
+            RefreshWardrobe();
+            OnSettingMutated();
+        }
+
+        private void RefreshWardrobe()
+        {
+            CatVariant cat = (CatVariant)_wardrobeCat.SelectedIndex;
+            CatOutfit outfit = _settings.GetOutfit(cat);
+            _syncingOutfit = true;
+            try
+            {
+                _glasses.IsChecked = outfit.Glasses;
+                _bow.IsChecked = outfit.Bow;
+                _headwear[(int)outfit.Head].IsChecked = true;
+            }
+            finally { _syncingOutfit = false; }
+            _outfitPortrait.Source = _portraitRenderer.CreateWardrobePortrait(cat, outfit);
+            AutomationProperties.SetName(_outfitPortrait, CatCatalog.GetDisplayName(cat) + "试穿预览");
         }
 
         // ---------------- TAB 2: Bubbles, Fullscreen & Privacy ----------------
@@ -774,28 +851,34 @@ namespace CatKeyboard.UI
             for (int i = 0; i < profiles.Length; i++)
             {
                 SoundProfileKind p = profiles[i];
-                Border card = new Border
+                RadioButton card = new RadioButton
                 {
-                    CornerRadius = new CornerRadius(8),
-                    BorderThickness = new Thickness(1.5),
-                    Padding = new Thickness(12, 8, 12, 8),
-                    Margin = new Thickness(0, 0, 8, 8),
-                    Cursor = Cursors.Hand,
-                    Tag = p
+                    Content = CatCatalog.GetSoundProfileName(p), GroupName = "SoundProfile",
+                    Padding = new Thickness(3, 0, 4, 0), Margin = new Thickness(0, 4, 12, 8),
+                    VerticalContentAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand
                 };
-                TextBlock txt = new TextBlock { Text = CatCatalog.GetSoundProfileName(p), FontSize = 12.5, FontWeight = FontWeights.Medium };
-                txt.SetResourceReference(TextBlock.ForegroundProperty, "TextInk");
-                card.Child = txt;
-                card.MouseLeftButtonUp += delegate
+                card.SetResourceReference(Control.ForegroundProperty, "TextInk");
+                card.Checked += delegate
                 {
+                    if (_initializing || _settings.SoundProfile == p) return;
                     _settings.SoundProfile = p;
                     OnSettingMutated();
+                };
+                card.Click += delegate
+                {
                     if (_onPreviewSoundProfile != null) _onPreviewSoundProfile(p);
                 };
-                _soundProfileCards.Add(card);
+                _soundProfiles.Add(card);
                 profileWrap.Children.Add(card);
             }
             profileContent.Children.Add(profileWrap);
+            profileContent.Children.Add(MakeCardTitle("试敲区"));
+            _auditionField = new TextBox { MinHeight = 32, Padding = new Thickness(8, 5, 8, 5) };
+            _auditionField.SetResourceReference(Control.BackgroundProperty, "BgControl");
+            _auditionField.SetResourceReference(Control.ForegroundProperty, "TextInk");
+            _auditionField.SetResourceReference(Control.BorderBrushProperty, "TextMuted");
+            AutomationProperties.SetName(_auditionField, "试敲区");
+            profileContent.Children.Add(_auditionField);
             stack.Children.Add(MakeCard(profileContent));
 
             StackPanel subSound = new StackPanel();
@@ -1541,6 +1624,7 @@ namespace CatKeyboard.UI
             if (_autoUpdateToggle != null) _autoUpdateToggle.IsChecked = _settings.AutoCheckUpdates;
 
             UpdateSliderLabels();
+            RefreshWardrobe();
             UpdateAllSelectionVisuals();
             UpdateControlsEnabledState();
             RefreshStats();
@@ -1563,8 +1647,7 @@ namespace CatKeyboard.UI
             ApplyTagCardSelection(_nightBreedCards, _settings.NightCatVariant);
             ApplyTagCardSelection(_fixedBreedCards, fixedBreed);
             ApplyTagCardSelection(_kbThemeCards, _settings.KeyboardTheme);
-            ApplyTagCardSelection(_accessoryCards, _settings.Accessory);
-            ApplyTagCardSelection(_soundProfileCards, _settings.SoundProfile);
+            _soundProfiles[(int)_settings.SoundProfile].IsChecked = true;
 
             ApplySegmentedSelection(_bubbleFilterPills, (int)_settings.BubbleFilter);
             ApplySegmentedSelection(_fullscreenPills, (int)_settings.FullscreenBehavior);
@@ -1621,6 +1704,7 @@ namespace CatKeyboard.UI
             _soundTypingToggle.IsEnabled = soundOn;
             _soundInteractToggle.IsEnabled = soundOn;
             _volumeSlider.IsEnabled = soundOn;
+            _auditionField.IsEnabled = soundOn;
 
             _altDragToggle.IsEnabled = _settings.IsLockedClickThrough;
         }

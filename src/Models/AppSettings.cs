@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.Serialization;
@@ -62,6 +63,31 @@ namespace CatKeyboard.Models
         BowTie = 2,
         Headphones = 3,
         MiniCrown = 4
+    }
+
+    public enum HeadwearKind { None, Headphones, MiniCrown }
+
+    [DataContract]
+    public struct CatOutfit
+    {
+        [DataMember] public bool Glasses { get; set; }
+        [DataMember] public bool Bow { get; set; }
+        private HeadwearKind _head;
+        [DataMember] public HeadwearKind Head
+        {
+            get { return _head; }
+            set { _head = value == HeadwearKind.Headphones || value == HeadwearKind.MiniCrown ? value : HeadwearKind.None; }
+        }
+
+        public static CatOutfit FromAccessory(CatAccessoryKind accessory)
+        {
+            return new CatOutfit {
+                Glasses = accessory == CatAccessoryKind.RoundGlasses,
+                Bow = accessory == CatAccessoryKind.BowTie,
+                Head = accessory == CatAccessoryKind.Headphones ? HeadwearKind.Headphones :
+                    accessory == CatAccessoryKind.MiniCrown ? HeadwearKind.MiniCrown : HeadwearKind.None
+            };
+        }
     }
 
     public enum FullscreenBehavior
@@ -201,6 +227,7 @@ namespace CatKeyboard.Models
         [DataMember] public int FixedCatVariantValue { get; set; }
         [DataMember] public int KeyboardThemeValue { get; set; }
         [DataMember] public int AccessoryValue { get; set; }
+        [DataMember(EmitDefaultValue = false)] private Dictionary<int, CatOutfit> Outfits { get; set; }
         [DataMember] public int BubbleFilterValue { get; set; }
         [DataMember] public int SoundProfileValue { get; set; }
         [DataMember] public int FullscreenBehaviorValue { get; set; }
@@ -261,6 +288,19 @@ namespace CatKeyboard.Models
             set { AccessoryValue = (int)value; }
         }
 
+        public CatOutfit GetOutfit(CatVariant cat)
+        {
+            CatOutfit outfit;
+            return Outfits != null && Outfits.TryGetValue((int)cat, out outfit)
+                ? outfit : CatOutfit.FromAccessory(Accessory);
+        }
+
+        public void SetOutfit(CatVariant cat, CatOutfit outfit)
+        {
+            if (Outfits == null) Outfits = new Dictionary<int, CatOutfit>();
+            Outfits[(int)cat] = outfit;
+        }
+
         public BubbleFilterMode BubbleFilter
         {
             get { return (BubbleFilterMode)BubbleFilterValue; }
@@ -319,6 +359,7 @@ namespace CatKeyboard.Models
             FixedCatVariant = CatVariant.White;
             KeyboardTheme = KeyboardThemeKind.Auto;
             Accessory = CatAccessoryKind.None;
+            Outfits = null;
             BubbleFilter = BubbleFilterMode.All;
             SoundProfile = SoundProfileKind.Thock;
             FullscreenBehavior = FullscreenBehavior.HideAndMute;

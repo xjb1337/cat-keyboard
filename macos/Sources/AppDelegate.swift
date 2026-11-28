@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var frameTimer: Timer?
     private var slowTimer: Timer?
     private var lastFrameTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastStatsTime = Date.timeIntervalSinceReferenceDate
     private var isFullscreenSuppressed = false
     private var isAltTempUnlocked = false
     private var latestUpdate: UpdateReleaseInfo?
@@ -29,16 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         settings.autoStart = StartupManager.isAutoStartEnabled()
         statsTracker.onRestReminderTriggered = { [weak self] mins in
-            DispatchQueue.main.async {
-                guard let self = self, !self.isFullscreenSuppressed else { return }
-                self.canvasView.triggerRestReminder(minutes: mins)
-            }
+            self?.canvasView.triggerRestReminder(minutes: mins)
         }
 
         setupFloatingWindow()
         setupStatusBar()
-        setupInputMonitor()
         applySettingsToUI()
+        setupInputMonitor()
         restoreOrDefaultPosition()
 
         window.orderFrontRegardless()
@@ -112,7 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.soundEngine.playMeow(variant)
         }
         canvasView.onPetInteraction = { [weak self] in
-            self?.statsTracker.recordPetInteraction()
+            guard let self = self else { return }
+            self.advanceStatsClock()
+            self.statsTracker.recordPetInteraction()
         }
         canvasView.onToolbarAction = { [weak self] action in
             self?.handleToolbarAction(action)
@@ -146,22 +146,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupInputMonitor() {
         inputMonitor.onKeyDown = { [weak self] keyCode, flags in
             guard let self = self else { return }
+            self.advanceStatsClock()
             self.statsTracker.recordKeyPress()
             self.canvasView.onKeyDown(keyCode: keyCode)
 
-            if !self.isFullscreenSuppressed && self.settings.soundEnabled && self.settings.soundTyping {
-                self.soundEngine.playKey(isSpace: keyCode == kVK_Space)
+            if !self.isFullscreenSuppressed, self.settings.soundEnabled,
+               self.settings.soundTyping || self.settingsController?.isAuditioning == true {
+                self.soundEngine.playKey(code: self.settings.manualPrivacy ? kVK_ANSI_A : (keyCode ?? kVK_ANSI_A))
             }
             if self.settings.showBubbles {
-                if self.settings.manualPrivacy {
-                    if self.settings.privacyMaskStyle == .maskDots {
-                        self.canvasView.showBubble("•••", kind: .privacy)
-                    }
-                } else {
+                if let keyCode = keyCode {
                     let formatted = MacKeyFormatter.formatShortcut(keyCode: keyCode, flags: flags, model: self.canvasView.keyboard)
                     if self.settings.bubbleFilter == .all || formatted.isShortcut {
                         self.canvasView.showBubble(formatted.text, kind: .input)
                     }
+                } else if self.settings.manualPrivacy && self.settings.privacyMaskStyle == .maskDots {
+                    self.canvasView.showBubble("•••", kind: .privacy)
                 }
             }
         }
@@ -173,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         inputMonitor.onMouseDown = { [weak self] btn in
             guard let self = self else { return }
+            self.advanceStatsClock()
             self.statsTracker.recordMouseClick()
             self.canvasView.onMouseButtonDown()
             if !self.isFullscreenSuppressed && self.settings.soundEnabled && self.settings.soundTyping {
@@ -186,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inputMonitor.onMouseScroll = { [weak self] delta in
             guard let self = self else { return }
             self.canvasView.onMouseScroll(delta: delta)
+            if self.canvasView.isSleeping { return }
             if self.settings.showBubbles && self.settings.showScrollBubbles && self.settings.bubbleFilter == .all && !self.settings.manualPrivacy {
                 self.canvasView.showBubble(delta > 0 ? "滚轮 ↑" : "滚轮 ↓", kind: .input)
             }
@@ -200,6 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Loops
+
+    private func advanceStatsClock() {
+        let now = Date.timeIntervalSinceReferenceDate
+        let elapsed = now - lastStatsTime
+        lastStatsTime = now
+        statsTracker.update(dt: elapsed, reminderEnabled: settings.restReminderEnabled && !isFullscreenSuppressed,
+                            reminderMinutes: settings.restReminderMinutes)
+    }
 
     private func onFrameTick() {
         let now = ProcessInfo.processInfo.systemUptime
@@ -227,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canvasView.updateCursorHover(logicalPoint: nil, inside: false)
         }
 
-        statsTracker.update(dt: dt, reminderEnabled: settings.restReminderEnabled, reminderMinutes: settings.restReminderMinutes)
+        advanceStatsClock()
         canvasView.todayKeystrokes = statsTracker.today.keyPresses
         canvasView.currentWpm = statsTracker.currentWpm
         canvasView.update(dt: dt)
@@ -236,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func onSlowTick() {
         // Shift check
         let desired = ShiftScheduler.resolveVariant(settings: settings)
-        if desired != canvasView.activeVariant {
+        if desired != canvasView.targetVariant {
             canvasView.startShiftHandover(to: desired, forceReplay: false)
             updateStatusIcon(desired)
             settingsController?.syncActiveCat(desired)
@@ -257,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canvasView.showBubble("辅助功能权限已就绪，开始同步敲键盘!", kind: .shift)
         }
 
-        statusItem?.button?.toolTip = "猫猫敲键盘 · \(canvasView.activeVariant.shortName) · 今日 \(statsTracker.today.keyPresses) 键"
+        statusItem?.button?.toolTip = "猫猫敲键盘 · \(canvasView.targetVariant.shortName) · 今日 \(statsTracker.today.keyPresses) 键"
     }
 
     private func applyFullscreenSuppression(_ suppressed: Bool) {
@@ -285,10 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applySettingsToUI() {
         canvasView.useCompactLegends = settings.scale < 0.8
         canvasView.keyboardTheme = settings.keyboardTheme
-        canvasView.accessory = settings.accessory
+        canvasView.outfitForVariant = settings.outfit(for:)
         canvasView.statsOverlayMode = settings.statsOverlayMode
         canvasView.isSoundEnabled = settings.soundEnabled
         canvasView.isLockedClickThrough = settings.isLockedClickThrough
+        inputMonitor.isPrivacyActive = settings.manualPrivacy
         canvasView.isPrivacyActive = settings.manualPrivacy
         if !settings.showBubbles { canvasView.clearInputBubbles() }
 
@@ -312,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasView.isDayAmbient = (settings.shiftMode == .auto)
             ? ShiftScheduler.isDayWindow(settings: settings)
             : !desired.isDarkMood
-        if desired != canvasView.activeVariant {
+        if desired != canvasView.targetVariant {
             canvasView.startShiftHandover(to: desired, forceReplay: false)
             updateStatusIcon(desired)
         }
@@ -380,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch action {
         case .none: break
         case .nextCat:
-            let next = canvasView.activeVariant.nextBreed
+            let next = canvasView.targetVariant.nextBreed
             mutateSettings {
                 $0.shiftMode = .fixed
                 $0.fixedCatVariant = next
@@ -407,7 +418,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleManualPrivacy() {
         mutateSettings { $0.manualPrivacy.toggle() }
         if settings.manualPrivacy {
-            canvasView.clearInputBubbles()
             canvasView.showBubble("隐私模式已开启", kind: .privacy)
         } else {
             canvasView.showBubble("手动隐私已关闭", kind: .privacy)
@@ -437,18 +447,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 getSettings: { [weak self] in self?.settings ?? AppSettings() },
                 updateSettings: { [weak self] mutator in self?.mutateSettings(mutator) },
                 statsTracker: statsTracker,
-                activeCat: canvasView.activeVariant,
+                activeCat: canvasView.targetVariant,
                 initialRelease: latestUpdate
             )
             ctrl.onPreviewHandover = { [weak self] in self?.previewHandover() }
             ctrl.onResetPosition = { [weak self] in self?.resetPositionToBottomRight() }
             ctrl.onPreviewSound = { [weak self] in
                 guard let self = self, self.settings.soundEnabled else { return }
-                self.soundEngine.playMeow(self.canvasView.activeVariant)
+                self.soundEngine.playKey(isSpace: false)
             }
             ctrl.onPreviewSoundProfile = { [weak self] prof in
                 guard let self = self, self.settings.soundEnabled else { return }
-                self.soundEngine.playKeyForProfile(prof, isSpace: false)
+                self.soundEngine.playKey(code: kVK_ANSI_A, profile: prof)
+            }
+            ctrl.onLocalAuditionKey = { [weak self] code in
+                guard let self = self, !self.inputMonitor.receivesKeyboardEvents,
+                      self.settings.soundEnabled, !self.isFullscreenSuppressed else { return }
+                self.soundEngine.playKey(code: self.settings.manualPrivacy ? kVK_ANSI_A : code)
             }
             ctrl.onRequestAppExit = { NSApp.terminate(nil) }
             ctrl.onRequestAccessibility = { [weak self] in

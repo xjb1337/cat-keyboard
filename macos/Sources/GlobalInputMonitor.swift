@@ -11,10 +11,20 @@ enum MacMouseButton {
 
 final class GlobalInputMonitor {
     private var eventTap: CFMachPort?
+    var receivesKeyboardEvents: Bool {
+        guard let tap = eventTap else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
     private var runLoopSource: CFRunLoopSource?
     private var mouseMoveMonitor: Any?
 
-    var onKeyDown: ((Int, CGEventFlags) -> Void)?
+    private var privacyGeneration: UInt = 0
+    var isPrivacyActive = false {
+        didSet {
+            if isPrivacyActive && !oldValue { privacyGeneration &+= 1 }
+        }
+    }
+    var onKeyDown: ((Int?, CGEventFlags) -> Void)?
     var onKeyUp: ((Int) -> Void)?
     var onMouseDown: ((MacMouseButton) -> Void)?
     var onMouseUp: ((MacMouseButton) -> Void)?
@@ -94,6 +104,22 @@ final class GlobalInputMonitor {
         }
     }
 
+    private func enqueueKey(_ code: Int, flags: CGEventFlags, isDown: Bool) {
+        let visibleCode: Int? = isPrivacyActive ? nil : code
+        let visibleFlags: CGEventFlags = isPrivacyActive ? [] : flags
+        // Entering privacy invalidates queued keys even if it is switched off before delivery.
+        let generation = privacyGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let keyCode = generation == self.privacyGeneration ? visibleCode : nil
+            if isDown {
+                self.onKeyDown?(keyCode, keyCode == nil ? [] : visibleFlags)
+            } else if let keyCode = keyCode {
+                self.onKeyUp?(keyCode)
+            }
+        }
+    }
+
     func handleCGEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
@@ -115,23 +141,17 @@ final class GlobalInputMonitor {
                 }
                 return
             }
-            DispatchQueue.main.async { [weak self] in self?.onKeyDown?(keyCode, flags) }
+            enqueueKey(keyCode, flags: flags, isDown: true)
 
         case .keyUp:
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            DispatchQueue.main.async { [weak self] in self?.onKeyUp?(keyCode) }
+            enqueueKey(keyCode, flags: [], isDown: false)
 
         case .flagsChanged:
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
             let isPressed = Self.modifierIsDown(keyCode: keyCode, flags: flags)
-            DispatchQueue.main.async { [weak self] in
-                if isPressed {
-                    self?.onKeyDown?(keyCode, flags)
-                } else {
-                    self?.onKeyUp?(keyCode)
-                }
-            }
+            enqueueKey(keyCode, flags: flags, isDown: isPressed)
 
         case .leftMouseDown:
             DispatchQueue.main.async { [weak self] in self?.onMouseDown?(.left) }
