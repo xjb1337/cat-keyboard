@@ -54,7 +54,7 @@ final class CatCanvasView: NSView {
 
     private(set) var activeVariant: CatVariant = .white
     private var fromVariant: CatVariant = .white
-    private var toVariant: CatVariant = .white
+    private(set) var targetVariant: CatVariant = .white
     private var isHandoverActive = false
     private var handoverTimer: Double = 0
     private var handoverBubbleShown = false
@@ -62,10 +62,27 @@ final class CatCanvasView: NSView {
 
     // Public render configuration
     var keyboardTheme: KeyboardThemeKind = .auto
-    var accessory: CatAccessoryKind = .none
+    var outfitForVariant: (CatVariant) -> CatOutfit = { _ in CatOutfit() }
     var statsOverlayMode: StatsOverlayMode = .smartHover
     var isDayAmbient: Bool = true
-    var isPrivacyActive: Bool = false
+    var isPrivacyActive = false {
+        didSet {
+            guard isPrivacyActive && !oldValue else { return }
+            clearInputBubbles()
+            for key in keyboard.keys {
+                key.isHeld = false
+                key.glow = 0
+            }
+            leftPawHold = 0
+            rightPawHold = 0
+            leftPawDown = 0
+            rightPawDown = 0
+            leftSparkTimer = 0
+            rightSparkTimer = 0
+            altPawToggle = false
+            needsDisplay = true
+        }
+    }
     var isSoundEnabled: Bool = true
     var isLockedClickThrough: Bool = false
     var isAltTempUnlockActive: Bool = false
@@ -85,7 +102,8 @@ final class CatCanvasView: NSView {
     private var elapsed: Double = 0
     private var breathPhase: Double = 0
     private var idleSeconds: Double = 0
-    private var isSleeping: Bool = false
+    private(set) var isSleeping: Bool = false
+    private var nextScrollFlick = 0.0
     private var sleepBlend: Double = 0
     private var wakeBounce: Double = 0
     private var wakeStrength: Double = 0
@@ -156,16 +174,16 @@ final class CatCanvasView: NSView {
     func setInitialVariant(_ variant: CatVariant) {
         activeVariant = variant
         fromVariant = variant
-        toVariant = variant
+        targetVariant = variant
         isHandoverActive = false
         handoverTimer = 0
         needsDisplay = true
     }
 
     func startShiftHandover(to target: CatVariant, forceReplay: Bool) {
-        if !forceReplay && target == activeVariant && !isHandoverActive { return }
+        if !forceReplay && target == targetVariant { return }
         fromVariant = activeVariant
-        toVariant = target
+        targetVariant = target
         isHandoverActive = true
         handoverTimer = 0
         handoverBubbleShown = false
@@ -201,19 +219,22 @@ final class CatCanvasView: NSView {
         onSoundRequested?(.restChime)
     }
 
-    func onKeyDown(keyCode: Int) {
+    func onKeyDown(keyCode: Int?) {
         wakeUp()
         typingActivityTimer = 3.5
         recentPressTimes.append(elapsed)
 
         var normX = 0.5
         var normY = 0.5
-        if !isPrivacyActive, let pos = keyboard.onKeyDown(keyCode) {
-            normX = pos.normX
-            normY = pos.normY
+        var side = PawSide.either
+        if !isPrivacyActive, let code = keyCode {
+            side = MacKeyFormatter.pawSide(for: code)
+            if let pos = keyboard.onKeyDown(code) {
+                normX = pos.normX
+                normY = pos.normY
+            }
         }
 
-        var side = MacKeyFormatter.pawSide(for: keyCode)
         if side == .either {
             if mouseActivityTimer > 0.15 {
                 side = .left
@@ -247,9 +268,10 @@ final class CatCanvasView: NSView {
 
     func onMouseMove(normX: Double, normY: Double) {
         if abs(normX - mouseTargetX) > 0.015 || abs(normY - mouseTargetY) > 0.015 {
-            wakeUp()
             mouseTargetX = clamp(normX, -1.0, 1.0)
             mouseTargetY = clamp(normY, -1.0, 1.0)
+            if isSleeping { return }
+            wakeUp()
             mouseActivityTimer = 2.0
         }
     }
@@ -264,7 +286,13 @@ final class CatCanvasView: NSView {
     }
 
     func onMouseScroll(delta: Int) {
-        wakeUp()
+        if isSleeping {
+            if elapsed >= nextScrollFlick {
+                if delta > 0 { leftEarAngle = -8 } else { rightEarAngle = 8 }
+                nextScrollFlick = elapsed + 0.65
+            }
+            return
+        }
         mouseActivityTimer = 2.0
         mouseWheelNudge = delta > 0 ? -3.0 : 3.0
         mouseClickPress = 0.55
@@ -438,13 +466,13 @@ final class CatCanvasView: NSView {
             handoverTimer += dt
             if handoverTimer >= 1.45 && !handoverBubbleShown {
                 handoverBubbleShown = true
-                let icon = toVariant.isDarkMood ? "☾ " : "☀ "
-                showBubble(icon + toVariant.shortName + "接班啦!", kind: .shift)
-                onSoundRequested?(toVariant.isDarkMood ? .shiftNight : .shiftDay)
+                let icon = targetVariant.isDarkMood ? "☾ " : "☀ "
+                showBubble(icon + targetVariant.shortName + "接班啦!", kind: .shift)
+                onSoundRequested?(targetVariant.isDarkMood ? .shiftNight : .shiftDay)
             }
             if handoverTimer >= handoverDuration {
-                activeVariant = toVariant
-                fromVariant = toVariant
+                activeVariant = targetVariant
+                fromVariant = targetVariant
                 isHandoverActive = false
                 handoverTimer = 0
             }
@@ -455,7 +483,7 @@ final class CatCanvasView: NSView {
         excitement += (targetExcite - excitement) * min(1.0, dt * 5.0)
 
         if blinkProgress > 0 {
-            blinkProgress = max(0.0, blinkProgress - dt * 7.0)
+            blinkProgress = max(0.0, blinkProgress - dt * (idleSeconds > 8 ? 2.4 : 5.0))
         } else {
             blinkCountdown -= dt
             if blinkCountdown <= 0 {
@@ -544,7 +572,7 @@ final class CatCanvasView: NSView {
                 let outT = smoothStep(0.45, 0.85, handoverTimer)
                 catSlideX = CGFloat(-outT * 210.0)
             } else {
-                drawVariant = toVariant
+                drawVariant = targetVariant
                 let inT = smoothStep(0.85, 1.50, handoverTimer)
                 catSlideX = CGFloat((1.0 - inT) * 210.0)
                 catSlideY = CGFloat(-sin(inT * .pi) * 7.0)
@@ -557,7 +585,7 @@ final class CatCanvasView: NSView {
         // 1. Cat body/head/ears/accessories behind desk
         ctx.saveGState()
         ctx.translateBy(x: catSlideX, y: catSlideY)
-        drawCat(ctx: ctx, p: pal, variant: drawVariant, isWaving: isWaving)
+        drawCat(ctx: ctx, p: pal, variant: drawVariant, isWaving: isWaving, outfit: outfitForVariant(drawVariant))
         ctx.restoreGState()
 
         // 2. Desk, compact 79-key keyboard & wireless mouse
@@ -596,12 +624,25 @@ final class CatCanvasView: NSView {
         }
     }
 
-    private func drawCat(ctx: CGContext, p: CatPalette, variant: CatVariant, isWaving: Bool) {
+    func wardrobePortrait(for cat: CatVariant, outfit: CatOutfit) -> NSImage {
+        NSImage(size: NSSize(width: 176, height: 151), flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.saveGState()
+            ctx.translateBy(x: -113, y: -91)
+            let palette = CatPalette.forVariant(cat, keyboardTheme: .auto)
+            self.drawCat(ctx: ctx, p: palette, variant: cat, isWaving: false, outfit: outfit)
+            self.drawPaws(ctx: ctx, p: palette, variant: cat, isWaving: false)
+            ctx.restoreGState()
+            return true
+        }
+    }
+
+    private func drawCat(ctx: CGContext, p: CatPalette, variant: CatVariant, isWaving: Bool, outfit: CatOutfit) {
         let isDarkCoat = variant.isDarkMood
         let isChubby = (variant == .black || variant == .orange)
 
         let breath = sin(breathPhase) * (2.0 - sleepBlend * 0.5)
-        let sleepDipY = sleepBlend * 7.5
+        let sleepDipY = sleepBlend * 11.0
         let wakeT = 1.0 - wakeBounce
         let wakeWave = wakeBounce > 0 ? sin(wakeT * .pi) : 0.0
         let wakePopY = -(wakeWave * wakeWave) * 3.2 * wakeStrength
@@ -609,12 +650,12 @@ final class CatCanvasView: NSView {
         let purrX = petIntensity > 0.12 ? sin(elapsed * 32.0) * petIntensity * 0.75 : 0.0
         let purrY = petIntensity > 0.12 ? cos(elapsed * 26.0) * petIntensity * 0.45 : 0.0
 
-        let cx = CGFloat(202.0 + purrX)
+        let cx = CGFloat(202.0 - sleepBlend * 5.0 + purrX)
         let cy = CGFloat(176.0 + breath + sleepDipY + wakePopY + typingBounce + purrY)
 
         let mouseTilt = -(mouseCurrX * mouseModeBlend * 2.6)
         let cursorTilt = cursorNearBlend * cursorGazeX * 3.4 + sin(elapsed * 4.5) * petIntensity * 2.8
-        let headTiltDeg = sin(elapsed * 0.9) * 1.0 + sleepBlend * 4.0 + lerp(mouseTilt, cursorTilt, cursorNearBlend)
+        let headTiltDeg = sin(elapsed * 0.9) + sleepBlend * 9.0 + lerp(mouseTilt, cursorTilt, cursorNearBlend)
 
         ctx.saveGState()
         ctx.translateBy(x: cx, y: cy + 32)
@@ -700,8 +741,12 @@ final class CatCanvasView: NSView {
         drawNoseAndMouth(cx: cx, cy: cy + 10, p: p, variant: variant, isWaving: isWaving)
         drawWhiskers(cx: cx, cy: cy + 4, p: p, isChubby: isChubby)
 
-        // Accessories (head-transform synced!)
-        drawAccessory(cx: cx, cy: cy, isChubby: isChubby, outline: p.outline)
+        if sleepBlend > 0.10 { drawCurledTail(ctx: ctx, cx: cx, cy: cy, p: p) }
+
+        if outfit.bow { drawAccessory(.bowTie, cx: cx, cy: cy, isChubby: isChubby, outline: p.outline) }
+        if outfit.glasses { drawAccessory(.roundGlasses, cx: cx, cy: cy, isChubby: isChubby, outline: p.outline) }
+        if outfit.head == .headphones { drawAccessory(.headphones, cx: cx, cy: cy, isChubby: isChubby, outline: p.outline) }
+        if outfit.head == .miniCrown { drawAccessory(.miniCrown, cx: cx, cy: cy, isChubby: isChubby, outline: p.outline) }
 
         ctx.restoreGState()
     }
@@ -771,7 +816,7 @@ final class CatCanvasView: NSView {
             return
         }
 
-        if sleepBlend > 0.55 {
+        if sleepBlend > 0.85 {
             for side: CGFloat in [-1, 1] {
                 let ex = cx + side * offsetX
                 let arc = NSBezierPath()
@@ -795,7 +840,8 @@ final class CatCanvasView: NSView {
             return
         }
 
-        if blinkProgress > 0.28 {
+        let closure = max(sin(.pi * blinkProgress), smoothStep(0.05, 0.85, sleepBlend))
+        if closure > 0.96 {
             let line = NSBezierPath()
             line.lineWidth = 2.8; line.lineCapStyle = .round
             for side: CGFloat in [-1, 1] {
@@ -807,6 +853,12 @@ final class CatCanvasView: NSView {
             return
         }
 
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x: 0, y: cy + 1)
+        ctx.scaleBy(x: 1, y: CGFloat(1 - closure * 0.92))
+        ctx.translateBy(x: 0, y: -cy - 1)
         for side: CGFloat in [-1, 1] {
             let ex = cx + side * offsetX
             let eyeRect = NSRect(x: ex - 8.5, y: cy - 8.5, width: 17, height: 17)
@@ -862,7 +914,35 @@ final class CatCanvasView: NSView {
         w.stroke()
     }
 
-    private func drawAccessory(cx: CGFloat, cy: CGFloat, isChubby: Bool, outline: NSColor) {
+    private func drawCurledTail(ctx: CGContext, cx: CGFloat, cy: CGFloat, p: CatPalette) {
+        let curl = CGFloat(smoothStep(0.10, 0.90, sleepBlend))
+        let tipY = cy + 37 - 22 * curl
+        let curve = NSBezierPath()
+        curve.lineCapStyle = .round
+        curve.move(to: NSPoint(x: cx + 50, y: cy + 39))
+        curve.curve(to: NSPoint(x: cx - 30, y: cy + 40), controlPoint1: NSPoint(x: cx + 55, y: cy + 61), controlPoint2: NSPoint(x: cx - 37, y: cy + 65))
+        curve.curve(to: NSPoint(x: cx - 7, y: tipY), controlPoint1: NSPoint(x: cx - 28, y: tipY + 8), controlPoint2: NSPoint(x: cx - 19, y: tipY))
+        ctx.saveGState()
+        ctx.setAlpha(curl)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        p.outline.setStroke()
+        curve.lineWidth = 16
+        curve.stroke()
+        p.furShadow.setStroke()
+        curve.lineWidth = 11
+        curve.stroke()
+        let tip = NSBezierPath()
+        tip.lineCapStyle = .round
+        tip.lineWidth = 10
+        tip.move(to: NSPoint(x: cx - 17, y: tipY + 2.4))
+        tip.line(to: NSPoint(x: cx - 7, y: tipY))
+        p.pawBase.setStroke()
+        tip.stroke()
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
+    }
+
+    private func drawAccessory(_ accessory: CatAccessoryKind, cx: CGFloat, cy: CGFloat, isChubby: Bool, outline: NSColor) {
         switch accessory {
         case .none:
             return
@@ -1020,8 +1100,8 @@ final class CatCanvasView: NSView {
         let catRightKeyX = Double(kbX + kbPadX) + (1.0 - rightTargetNormX) * Double(kbW - kbPadX * 2)
         let catRightKeyY = Double(kbY + kbPadY) + (1.0 - rightTargetNormY) * Double(kbH - kbPadY * 2)
 
-        let rightRaisedX = 136.0
-        let rightRaisedY = 210.0 + breath
+        let rightRaisedX = 136.0 + sleepBlend * 38.0
+        let rightRaisedY = 210.0 + sleepBlend * 10.0 + breath
         if isWaving {
             let wavePhase = elapsed * 14.0
             drawSinglePaw(ctx: ctx, x: CGFloat(rightRaisedX - 16 + sin(wavePhase) * 10), y: CGFloat(rightRaisedY - 22), angleDeg: -28 + sin(wavePhase) * 20, p: p, showBeans: true)
@@ -1033,22 +1113,28 @@ final class CatCanvasView: NSView {
             let rx = lerp(kbXPos, mouseXPos, mouseModeBlend)
             let ry = lerp(kbYPos, mouseYPos, mouseModeBlend)
             let rRot = lerp(lerp(-18.0, 6.0, rightPawDown), 8.0 - mouseCurrX * 7.0, mouseModeBlend)
-            drawSinglePaw(ctx: ctx, x: CGFloat(rx), y: CGFloat(ry), angleDeg: rRot, p: p, showBeans: mouseModeBlend < 0.35 && rightPawDown < 0.45)
+            drawSinglePaw(ctx: ctx, x: CGFloat(rx), y: CGFloat(ry), angleDeg: rRot, p: p,
+                          showBeans: mouseModeBlend < 0.35 && rightPawDown < 0.45 && sleepBlend < 0.55,
+                          press: lerp(rightPawDown, mouseClickPress, mouseModeBlend))
         }
 
-        let leftRaisedX = 266.0
-        let leftRaisedY = 208.0 + breath
+        let leftRaisedX = 266.0 - sleepBlend * 43.0
+        let leftRaisedY = 208.0 + sleepBlend * 11.0 + breath
         let lx = lerp(leftRaisedX, catLeftKeyX, leftPawDown)
         let ly = lerp(leftRaisedY, catLeftKeyY, leftPawDown)
         let lRot = lerp(18.0, -6.0, leftPawDown)
-        drawSinglePaw(ctx: ctx, x: CGFloat(lx), y: CGFloat(ly), angleDeg: lRot, p: p, showBeans: leftPawDown < 0.45)
+        drawSinglePaw(ctx: ctx, x: CGFloat(lx), y: CGFloat(ly), angleDeg: lRot, p: p,
+                      showBeans: leftPawDown < 0.45 && sleepBlend < 0.55, press: leftPawDown)
     }
 
-    private func drawSinglePaw(ctx: CGContext, x: CGFloat, y: CGFloat, angleDeg: Double, p: CatPalette, showBeans: Bool) {
+    private func drawSinglePaw(ctx: CGContext, x: CGFloat, y: CGFloat, angleDeg: Double, p: CatPalette, showBeans: Bool, press: Double = 0) {
         ctx.saveGState()
         ctx.translateBy(x: x, y: y)
         ctx.rotate(by: CGFloat(angleDeg * .pi / 180.0))
 
+        ctx.translateBy(x: 0, y: 10)
+        ctx.scaleBy(x: CGFloat(1 + 0.09 * press), y: CGFloat(1 - 0.16 * press))
+        ctx.translateBy(x: 0, y: -10)
         let paw = NSBezierPath(ovalIn: NSRect(x: -17, y: -14, width: 34, height: 28))
         p.pawBase.setFill()
         paw.fill()

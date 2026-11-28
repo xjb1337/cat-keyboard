@@ -75,7 +75,7 @@ namespace CatKeyboard.Models
             SaveToFile(StatsFilePath);
         }
 
-        internal void SaveToFile(string path)
+        internal bool SaveToFile(string path)
         {
             string tempPath = null;
             try
@@ -92,9 +92,10 @@ namespace CatKeyboard.Models
                 if (File.Exists(path)) File.Replace(tempPath, path, null);
                 else File.Move(tempPath, path);
                 tempPath = null;
+                return true;
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
             finally
             {
                 if (tempPath != null)
@@ -125,7 +126,7 @@ namespace CatKeyboard.Models
             for (int i = Days.Count - 1; i >= 0; i--)
             {
                 DateTime parsed;
-                if (string.IsNullOrEmpty(Days[i].DateKey) ||
+                if (Days[i] == null || string.IsNullOrEmpty(Days[i].DateKey) ||
                     !DateTime.TryParseExact(Days[i].DateKey, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out parsed) ||
                     parsed.Date < cutoff)
                 {
@@ -142,13 +143,15 @@ namespace CatKeyboard.Models
     public sealed class TypingStatsTracker
     {
         private const double WpmWindowSeconds = 12.0;
+        private const double ActiveWindowSeconds = 30.0;
         private const double IdleResetSeconds = 300.0; // 5 minutes idle resets continuous session
 
+        private readonly string _statsFilePath;
         private readonly StatsStore _store;
         private readonly Queue<double> _recentKeyTimes = new Queue<double>();
         private double _clockSeconds;
         private double _smoothedWpm;
-        private double _idleSeconds;
+        private double _idleSeconds = IdleResetSeconds;
         private double _continuousActiveSeconds;
         private double _activeSecondAccum;
         private double _saveTimer;
@@ -157,9 +160,12 @@ namespace CatKeyboard.Models
 
         public event Action<int> RestReminderTriggered;
 
-        public TypingStatsTracker()
+        public TypingStatsTracker() : this(StatsStore.StatsFilePath) { }
+
+        internal TypingStatsTracker(string statsFilePath)
         {
-            _store = StatsStore.Load();
+            _statsFilePath = statsFilePath;
+            _store = StatsStore.LoadFromFile(statsFilePath);
             _store.GetOrCreateDay(DateTime.Now);
         }
 
@@ -226,6 +232,7 @@ namespace CatKeyboard.Models
         {
             DailyStatEntry today = Today;
             today.PetCount++;
+            _idleSeconds = 0.0;
             _dirty = true;
         }
 
@@ -245,15 +252,19 @@ namespace CatKeyboard.Models
             today.ActiveSeconds = 0;
             _recentKeyTimes.Clear();
             _smoothedWpm = 0.0;
+            _idleSeconds = IdleResetSeconds;
             _continuousActiveSeconds = 0.0;
+            _activeSecondAccum = 0.0;
             _reminderPending = false;
-            _dirty = false;
-            _store.Save();
+            _dirty = true;
+            _saveTimer = 0.0;
+            Flush();
         }
 
         public void Update(double dt, bool restReminderEnabled, int restReminderMinutes)
         {
-            if (dt <= 0.0 || dt > 1.0) dt = Math.Min(Math.Max(dt, 0.0), 0.1);
+            if (dt <= 0.0 || double.IsNaN(dt) || double.IsInfinity(dt)) return;
+            double activeTime = Math.Min(dt, Math.Max(0.0, ActiveWindowSeconds - _idleSeconds));
             _clockSeconds += dt;
             _idleSeconds += dt;
 
@@ -287,10 +298,10 @@ namespace CatKeyboard.Models
             }
 
             // Continuous active session tracking (counts when user interacted within last 30s)
-            if (_idleSeconds < 30.0)
+            if (activeTime > 0.0)
             {
-                _continuousActiveSeconds += dt;
-                _activeSecondAccum += dt;
+                _continuousActiveSeconds += activeTime;
+                _activeSecondAccum += activeTime;
                 if (_activeSecondAccum >= 1.0)
                 {
                     int whole = (int)_activeSecondAccum;
@@ -299,7 +310,7 @@ namespace CatKeyboard.Models
                     _dirty = true;
                 }
             }
-            else if (_idleSeconds >= IdleResetSeconds)
+            if (_idleSeconds >= IdleResetSeconds)
             {
                 _continuousActiveSeconds = 0.0;
                 _reminderPending = false;
@@ -326,18 +337,16 @@ namespace CatKeyboard.Models
                 if (_saveTimer >= 15.0)
                 {
                     _saveTimer = 0.0;
-                    _dirty = false;
-                    _store.Save();
+                    Flush();
                 }
             }
         }
 
         public void Flush()
         {
-            if (_dirty)
+            if (_dirty && _store.SaveToFile(_statsFilePath))
             {
                 _dirty = false;
-                _store.Save();
             }
         }
     }

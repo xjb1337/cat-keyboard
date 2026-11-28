@@ -23,7 +23,7 @@ jobs:
           file dist/CatKeyboard.app/Contents/MacOS/CatKeyboard
           ls -lh dist/CatKeyboard-macOS.zip
 
-      - name: Verify macOS settings persistence & version logic
+      - name: Verify macOS settings, updates and widget behavior
         run: |
           mkdir -p /tmp/ck_verify
           cat > /tmp/ck_verify/main.swift << 'EOF'
@@ -85,9 +85,12 @@ jobs:
           precondition(UpdateService.normalizeVersion("v2.1.0-beta.1") == "2.1.0", "NormalizeVersion failed")
           precondition(UpdateService.compareVersions("v2.1.0", "2.0.9") > 0, "CompareVersions > failed")
           precondition(UpdateService.compareVersions("2.1.0", "v2.1.0") == 0, "CompareVersions == failed")
+          try verifyWidgetRegressions()
           print("macOS logic verification passed!")
           EOF
-          swiftc -swift-version 5 macos/Sources/{AppInfo,Models,UpdateService,FullscreenWatcher,GlobalInputMonitor}.swift /tmp/ck_verify/main.swift -framework AppKit -framework Carbon -o /tmp/ck_verify/verify_macos
+          swiftc -swift-version 5 macos/Sources/{AppInfo,Models,UpdateService,FullscreenWatcher,GlobalInputMonitor,CatCanvasView,CatTheme,KeyboardLayout,SoundEngine}.swift \
+            macos/tests/WidgetRegression.swift /tmp/ck_verify/main.swift \
+            -framework AppKit -framework Carbon -framework AVFoundation -o /tmp/ck_verify/verify_macos
           /tmp/ck_verify/verify_macos
           sh macos/tests/test-update.sh
 

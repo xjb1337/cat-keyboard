@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Carbon.HIToolbox
 
 enum CatSoundEffect {
     case keyTap
@@ -23,7 +24,10 @@ final class SoundEngine {
     private let audioQueue = DispatchQueue(label: "com.catkeyboard.sound")
     private var isEngineStarted = false
 
-    private var keyBuffers: [SoundProfileKind: (normal: [AVAudioPCMBuffer], space: AVAudioPCMBuffer)] = [:]
+    private var keySources: [SoundProfileKind: (tap: AVAudioPCMBuffer, wide: AVAudioPCMBuffer)] = [:]
+    private var keyBuffers: [Int: AVAudioPCMBuffer] = [:]
+    private var strikeLevels = Array(-3...3)
+    private var strikeIndex = 7
     private var meowBuffers: [CatVariant: AVAudioPCMBuffer] = [:]
     private var fxBuffers: [CatSoundEffect: AVAudioPCMBuffer] = [:]
 
@@ -33,9 +37,9 @@ final class SoundEngine {
 
     private let format: AVAudioFormat
 
-    init() {
+    init(preparePlayback: Bool = true) {
         self.format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        setupEngine()
+        if preparePlayback { setupEngine() }
         prebuildBuffers()
     }
 
@@ -61,12 +65,8 @@ final class SoundEngine {
 
     private func prebuildBuffers() {
         for profile in SoundProfileKind.allCases {
-            var normals: [AVAudioPCMBuffer] = []
-            for v in 0..<3 {
-                normals.append(synthesizeKey(profile: profile, isSpace: false, pitchScale: 0.96 + Double(v) * 0.04))
-            }
-            let space = synthesizeKey(profile: profile, isSpace: true, pitchScale: 0.85)
-            keyBuffers[profile] = (normals, space)
+            keySources[profile] = (synthesizeKey(profile: profile, isSpace: false, pitchScale: 1.0),
+                                   synthesizeKey(profile: profile, isSpace: true, pitchScale: 0.85))
         }
 
         let meowPitches: [CatVariant: Double] = [
@@ -88,14 +88,71 @@ final class SoundEngine {
     }
 
     func playKey(isSpace: Bool) {
-        playKeyForProfile(soundProfile, isSpace: isSpace)
+        playKey(code: isSpace ? kVK_Space : kVK_ANSI_A)
     }
 
-    func playKeyForProfile(_ profile: SoundProfileKind, isSpace: Bool) {
-        guard enabled else { return }
-        guard let pair = keyBuffers[profile] else { return }
-        let buf = isSpace ? pair.space : pair.normal[Int.random(in: 0..<pair.normal.count)]
-        playBuffer(buf, gain: volume)
+    func playKey(code: Int, profile: SoundProfileKind? = nil) {
+        guard enabled, let buffer = keyBuffer(for: code, profile: profile ?? soundProfile) else { return }
+        playBuffer(buffer, gain: volume * 0.70 * nextStrikeGain())
+    }
+
+    func keyBuffer(for code: Int, profile: SoundProfileKind) -> AVAudioPCMBuffer? {
+        let key = code & 255
+        let cacheKey = profile.rawValue * 256 + key
+        if let buffer = keyBuffers[cacheKey] { return buffer }
+        guard let pair = keySources[profile] else { return nil }
+        var source = pair.tap
+        var pitch: Double
+        var brightness: Double
+        switch key {
+        case kVK_ANSI_A: (pitch, brightness) = (0.976, 0.08)
+        case kVK_ANSI_S: (pitch, brightness) = (1.012, 0.06)
+        case kVK_ANSI_D: (pitch, brightness) = (1.032, 0.02)
+        case kVK_ANSI_F: (pitch, brightness) = (0.991, 0.09)
+        case kVK_Space:
+            source = pair.wide
+            (pitch, brightness) = (0.930, -0.06)
+        case kVK_Return:
+            source = pair.wide
+            (pitch, brightness) = (1.195, 0.18)
+        case kVK_ANSI_KeypadEnter:
+            source = pair.wide
+            (pitch, brightness) = (1.25, 0.24)
+        case kVK_Delete: (pitch, brightness) = (0.993, 0.16)
+        default:
+            pitch = 0.90 + Double(key * 37 % 101) * 0.0022
+            brightness = -0.30 + Double(key * 53 % 97) * 0.007
+        }
+        let count = Int(Double(source.frameLength - 1) / pitch) + 1
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let dest = buf.floatChannelData?[0], let samples = source.floatChannelData?[0] else { return nil }
+        buf.frameLength = AVAudioFrameCount(count)
+        var low = 0.0
+        let damping = key == kVK_Delete ? exp(-14.0 / sampleRate) : 1.0
+        var envelope = 1.0
+        for i in 0..<(count - 1) {
+            let pos = Double(i) * pitch
+            let j = Int(pos)
+            let sample = Double(samples[j]) + Double(samples[j + 1] - samples[j]) * (pos - Double(j))
+            low += 0.13 * (sample - low)
+            dest[i] = Float((sample + brightness * (sample - low)) * envelope)
+            envelope *= damping
+        }
+        dest[count - 1] = 0
+        keyBuffers[cacheKey] = buf
+        return buf
+    }
+
+    func nextStrikeGain() -> Float {
+        if strikeIndex == strikeLevels.count {
+            let last = strikeLevels[strikeIndex - 1]
+            strikeLevels.shuffle()
+            if strikeLevels[0] == last { strikeLevels.swapAt(0, 1) }
+            strikeIndex = 0
+        }
+        let gain = pow(10.0, Double(strikeLevels[strikeIndex]) / 20.0)
+        strikeIndex += 1
+        return Float(gain)
     }
 
     func playMeow(_ variant: CatVariant) {
@@ -118,7 +175,7 @@ final class SoundEngine {
             guard self.isEngineStarted, !self.players.isEmpty else { return }
             let node = self.players[self.playerCursor % self.players.count]
             self.playerCursor += 1
-            node.volume = max(0.05, min(1.0, gain))
+            node.volume = max(0, min(1.0, gain))
             node.stop()
             node.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
             node.play()
