@@ -10,6 +10,9 @@ func verifyWidgetRegressions() throws {
     verifyPrivacy()
     try verifyWardrobe()
     verifySleepingAndSound()
+    try verifySettingsAndHotkeys()
+    verifyEdgeDocking()
+    verifyAnimationsAndPortraits()
 }
 
 @MainActor
@@ -55,15 +58,26 @@ private func verifyWardrobe() throws {
 @MainActor
 private func verifySleepingAndSound() {
     let canvas = makeCanvas()
-    for frame in 0..<580 {
-        if frame % 8 == 0 { canvas.onMouseScroll(delta: 1) }
+    for _ in 0..<580 {
         canvas.update(dt: 0.05)
     }
     precondition(canvas.isSleeping)
     for _ in 0..<16 { canvas.update(dt: 0.05) }
     let sleeping = pixels(of: canvas)
+    canvas.onMouseMove(normX: 0.02, normY: 0)
+    precondition(canvas.isSleeping && pixels(of: canvas) == sleeping, "Tiny jitter should neither move mouse nor wake cat")
     canvas.onMouseScroll(delta: -1)
-    precondition(canvas.isSleeping && pixels(of: canvas) != sleeping, "Scroll should flick an ear")
+    precondition(!canvas.isSleeping, "Mouse scroll should wake sleeping cat")
+    for _ in 0..<580 {
+        canvas.update(dt: 0.05)
+    }
+    precondition(canvas.isSleeping)
+    canvas.onMouseMove(normX: 0.35, normY: 0)
+    precondition(!canvas.isSleeping, "Intentional mouse movement should wake sleeping cat")
+    for _ in 0..<580 {
+        canvas.update(dt: 0.05)
+    }
+    precondition(canvas.isSleeping)
     canvas.onKeyDown(keyCode: kVK_ANSI_A)
     precondition(!canvas.isSleeping && canvas.keyboard.findKey(kVK_ANSI_A)?.isHeld == true)
 
@@ -189,4 +203,86 @@ private func verifyPrivacy() {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
     precondition(downs == [nil, nil, kVK_ANSI_A] && modifiers == [[], [], .maskShift])
     precondition(ups == [kVK_ANSI_A])
+}
+
+@MainActor
+private func verifySettingsAndHotkeys() throws {
+    let legacyData = Data(#"{"scale":1.2,"soundEnabled":false}"#.utf8)
+    let migrated = try JSONDecoder().decode(AppSettings.self, from: legacyData)
+    precondition(abs(migrated.scale - 1.2) < 0.001 && !migrated.soundEnabled)
+    precondition(migrated.autoDockToEdges == true, "Legacy settings should default autoDockToEdges to true")
+    precondition(migrated.privacyHotkey == .defaultPrivacy && migrated.lockHotkey == .defaultLock)
+    precondition(migrated.muteHotkey.isEmpty && migrated.nextCatHotkey.isEmpty)
+
+    precondition(!MacHotkeyBinding.isValid(modifiers: 0, keyCode: kVK_Shift), "Bare modifier rejected")
+    precondition(!MacHotkeyBinding.isValid(modifiers: 0, keyCode: kVK_ANSI_A), "Unmodified letter rejected")
+    precondition(MacHotkeyBinding.isValid(modifiers: 0, keyCode: kVK_F8), "F8 allowed")
+    let cmdA = MacHotkeyBinding(modifiers: CGEventFlags.maskCommand.rawValue, keyCode: kVK_ANSI_A)
+    precondition(!cmdA.isEmpty && cmdA.formatDisplay().contains("A"), "kVK_ANSI_A (0) must not be treated as empty")
+
+    let monitor = GlobalInputMonitor()
+    let muteBind = MacHotkeyBinding(modifiers: CGEventFlags([.maskControl, .maskAlternate]).rawValue, keyCode: kVK_ANSI_M)
+    let nextBind = MacHotkeyBinding(modifiers: CGEventFlags([.maskControl, .maskAlternate]).rawValue, keyCode: kVK_ANSI_N)
+    monitor.muteHotkey = muteBind
+    monitor.nextCatHotkey = nextBind
+    var muteCount = 0, nextCount = 0
+    monitor.onToggleMuteHotkey = { muteCount += 1 }
+    monitor.onNextCatHotkey = { nextCount += 1 }
+    for code in [kVK_ANSI_M, kVK_ANSI_N] {
+        let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+        ev.flags = [.maskControl, .maskAlternate]
+        for rep: Int64 in [0, 1] {
+            ev.setIntegerValueField(.keyboardEventAutorepeat, value: rep)
+            monitor.handleCGEvent(type: .keyDown, event: ev)
+        }
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    precondition(muteCount == 1 && nextCount == 1, "Custom 4-slot hotkeys must fire once without autorepeat")
+}
+
+@MainActor
+private func verifyEdgeDocking() {
+    let leftScreen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    let rightScreen = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+    let single = [leftScreen]
+    let dual = [leftScreen, rightScreen]
+
+    precondition(EdgeDockHelper.detectEdgeDockTrigger(winLeft: -25, winWidth: 400, visibleLeft: 0, visibleRight: 1920, cursorX: 200, screenBounds: leftScreen, allScreenBounds: single, windowCenterY: 500) == .left)
+    precondition(EdgeDockHelper.detectEdgeDockTrigger(winLeft: 1550, winWidth: 400, visibleLeft: 0, visibleRight: 1920, cursorX: 1700, screenBounds: leftScreen, allScreenBounds: single, windowCenterY: 500) == .right)
+    precondition(EdgeDockHelper.detectEdgeDockTrigger(winLeft: 0, winWidth: 400, visibleLeft: 0, visibleRight: 1920, cursorX: 200, screenBounds: leftScreen, allScreenBounds: single, windowCenterY: 500) == .none)
+    precondition(EdgeDockHelper.detectEdgeDockTrigger(winLeft: 1550, winWidth: 400, visibleLeft: 0, visibleRight: 1920, cursorX: 1919, screenBounds: leftScreen, allScreenBounds: dual, windowCenterY: 500) == .none)
+    precondition(EdgeDockHelper.detectEdgeDockTrigger(winLeft: 3450, winWidth: 400, visibleLeft: 1920, visibleRight: 3840, cursorX: 3838, screenBounds: rightScreen, allScreenBounds: dual, windowCenterY: 500) == .right)
+    precondition(EdgeDockHelper.computePopOutX(side: .left, visibleLeft: 0, visibleRight: 1920, expandedWidth: 400) == 14)
+    precondition(EdgeDockHelper.computePopOutX(side: .right, visibleLeft: 0, visibleRight: 1920, expandedWidth: 400) == 1506)
+
+    let canvas = makeCanvas()
+    canvas.dockSide = .right
+    canvas.update(dt: 0.05)
+    canvas.updatePeekHover(logicalPoint: NSPoint(x: 40, y: 66), inside: true)
+    precondition(!canvas.canThrottleFrameRate, "Hovered peeking cat must stay at full frame rate")
+    canvas.dockSide = .none
+    canvas.triggerPopOutBounce()
+    precondition(!canvas.isSleeping)
+}
+
+@MainActor
+private func verifyAnimationsAndPortraits() {
+    let canvas = makeCanvas()
+    canvas.onKeyDown(keyCode: kVK_Return)
+    for _ in 0..<8 { canvas.update(dt: 0.05) }
+    _ = pixels(of: canvas)
+
+    // Advance 21.0s into drowsy + yawn phase (not yet asleep)
+    for _ in 0..<420 { canvas.update(dt: 0.05) }
+    precondition(!canvas.isSleeping, "Cat should still be drowsy/yawning before 25s")
+    _ = pixels(of: canvas)
+
+    // Advance to >29s -> settled into sleep with framerate throttling enabled
+    for _ in 0..<200 { canvas.update(dt: 0.05) }
+    precondition(canvas.isSleeping && canvas.canThrottleFrameRate, "Sleeping springs should settle for frame throttling")
+
+    for breed in CatVariant.allCases {
+        let img = canvas.wardrobePortrait(for: breed, outfit: CatOutfit(glasses: true, bow: false, head: .miniCrown))
+        precondition(img.size == NSSize(width: 176, height: 151) && img.tiffRepresentation != nil)
+    }
 }

@@ -24,6 +24,7 @@ final class GlobalInputMonitor {
             if isPrivacyActive && !oldValue { privacyGeneration &+= 1 }
         }
     }
+    var isSecureInputActive: () -> Bool = { IsSecureEventInputEnabled() }
     var onKeyDown: ((Int?, CGEventFlags) -> Void)?
     var onKeyUp: ((Int) -> Void)?
     var onMouseDown: ((MacMouseButton) -> Void)?
@@ -32,6 +33,14 @@ final class GlobalInputMonitor {
     var onMouseScroll: ((Int) -> Void)?
     var onTogglePrivacyHotkey: (() -> Void)?
     var onToggleLockHotkey: (() -> Void)?
+    var onToggleMuteHotkey: (() -> Void)?
+    var onNextCatHotkey: (() -> Void)?
+
+    var privacyHotkey: MacHotkeyBinding = .defaultPrivacy
+    var lockHotkey: MacHotkeyBinding = .defaultLock
+    var muteHotkey: MacHotkeyBinding = .empty
+    var nextCatHotkey: MacHotkeyBinding = .empty
+    var isRecordingHotkey: Bool = false
 
     private(set) var isAccessibilityTrusted: Bool = false
 
@@ -105,8 +114,9 @@ final class GlobalInputMonitor {
     }
 
     private func enqueueKey(_ code: Int, flags: CGEventFlags, isDown: Bool) {
-        let visibleCode: Int? = isPrivacyActive ? nil : code
-        let visibleFlags: CGEventFlags = isPrivacyActive ? [] : flags
+        let protected = isPrivacyActive || isSecureInputActive()
+        let visibleCode: Int? = protected ? nil : code
+        let visibleFlags: CGEventFlags = protected ? [] : flags
         // Entering privacy invalidates queued keys even if it is switched off before delivery.
         let generation = privacyGeneration
         DispatchQueue.main.async { [weak self] in
@@ -132,14 +142,27 @@ final class GlobalInputMonitor {
         case .keyDown:
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            let isCtrlOpt = flags.contains(.maskControl) && flags.contains(.maskAlternate)
-            if isCtrlOpt && (keyCode == kVK_ANSI_P || keyCode == kVK_ANSI_L) {
-                guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
-                DispatchQueue.main.async { [weak self] in
-                    if keyCode == kVK_ANSI_P { self?.onTogglePrivacyHotkey?() }
-                    else { self?.onToggleLockHotkey?() }
+            if !isRecordingHotkey {
+                if privacyHotkey.matches(keyCode: keyCode, flags: flags) {
+                    guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onTogglePrivacyHotkey?() }
+                    return
                 }
-                return
+                if lockHotkey.matches(keyCode: keyCode, flags: flags) {
+                    guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onToggleLockHotkey?() }
+                    return
+                }
+                if muteHotkey.matches(keyCode: keyCode, flags: flags) {
+                    guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onToggleMuteHotkey?() }
+                    return
+                }
+                if nextCatHotkey.matches(keyCode: keyCode, flags: flags) {
+                    guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onNextCatHotkey?() }
+                    return
+                }
             }
             enqueueKey(keyCode, flags: flags, isDown: true)
 
@@ -166,10 +189,7 @@ final class GlobalInputMonitor {
         case .otherMouseUp:
             DispatchQueue.main.async { [weak self] in self?.onMouseUp?(.middle) }
         case .mouseMoved, .leftMouseDragged:
-            let loc = event.location
-            let bounds = CGDisplayBounds(CGMainDisplayID())
-            let nx = bounds.width > 1 ? max(-1.0, min(1.0, (Double(loc.x - bounds.minX) / Double(bounds.width)) * 2.0 - 1.0)) : 0.0
-            let ny = bounds.height > 1 ? max(-1.0, min(1.0, (Double(loc.y - bounds.minY) / Double(bounds.height)) * 2.0 - 1.0)) : 0.0
+            let (nx, ny) = Self.normalizedCoordinates(forCGPoint: event.location)
             DispatchQueue.main.async { [weak self] in self?.onMouseMove?(nx, ny) }
         case .scrollWheel:
             let delta = Int(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
@@ -199,9 +219,22 @@ final class GlobalInputMonitor {
         return CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(keyCode))
     }
 
+    private static func normalizedCoordinates(forCGPoint loc: CGPoint) -> (Double, Double) {
+        var displayId = CGMainDisplayID()
+        var matchedId: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(loc, 1, &matchedId, &count) == .success && count > 0 {
+            displayId = matchedId
+        }
+        let bounds = CGDisplayBounds(displayId)
+        let nx = bounds.width > 1 ? max(-1.0, min(1.0, (Double(loc.x - bounds.minX) / Double(bounds.width)) * 2.0 - 1.0)) : 0.0
+        let ny = bounds.height > 1 ? max(-1.0, min(1.0, (Double(loc.y - bounds.minY) / Double(bounds.height)) * 2.0 - 1.0)) : 0.0
+        return (nx, ny)
+    }
+
     private func emitNormalizedMouseFromAppKit() {
         let loc = NSEvent.mouseLocation
-        guard let screen = NSScreen.main else { return }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(loc) }) ?? NSScreen.main else { return }
         let frame = screen.frame
         let nx = frame.width > 1 ? max(-1.0, min(1.0, (Double(loc.x - frame.minX) / Double(frame.width)) * 2.0 - 1.0)) : 0.0
         let ny = frame.height > 1 ? max(-1.0, min(1.0, 1.0 - (Double(loc.y - frame.minY) / Double(frame.height)) * 2.0)) : 0.0

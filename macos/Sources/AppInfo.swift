@@ -1,7 +1,7 @@
 import Foundation
 
 enum AppInfo {
-    static let version = "2.2.0"
+    static let version = "2.3.0"
     static let bundleIdentifier = "com.catkeyboard.app"
     static let githubOwner = "xjb1337"
     static let githubRepo = "cat-keyboard"

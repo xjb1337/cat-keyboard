@@ -28,6 +28,19 @@ namespace CatKeyboard.Visuals
             get { return _keys; }
         }
 
+        public bool HasActiveGlow
+        {
+            get
+            {
+                for (int i = 0; i < _keys.Count; i++)
+                {
+                    KeyCapSpec k = _keys[i];
+                    if (k.IsHeld || k.Glow > 0.005) return true;
+                }
+                return false;
+            }
+        }
+
         public FullKeyboardModel()
         {
             BuildAnsiFullLayout();

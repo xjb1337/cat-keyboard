@@ -27,8 +27,21 @@ namespace CatKeyboard.UI
         private readonly Action _onPreviewSound;
         private readonly Action<SoundProfileKind> _onPreviewSoundProfile;
         private readonly Action _onRequestAppExit;
-        private readonly bool _privacyHotkeyAvailable;
-        private readonly bool _lockHotkeyAvailable;
+        private readonly Func<HotkeySlot, HotkeyRegState> _getHotkeyState;
+        private readonly Action<bool> _onHotkeyRecordingChanged;
+
+        private sealed class HotkeyRecorderRow
+        {
+            public HotkeySlot Slot;
+            public HotkeyBinding DefaultBinding;
+            public Button CaptureButton;
+            public Button ClearButton;
+            public Button ResetButton;
+            public TextBlock HintText;
+        }
+
+        private readonly List<HotkeyRecorderRow> _hotkeyRows = new List<HotkeyRecorderRow>();
+        private HotkeySlot? _recordingSlot;
 
         private CatVariant _activeCat;
         private bool _isDarkTheme;
@@ -106,6 +119,7 @@ namespace CatKeyboard.UI
 
         // Tab 5: Window & System & Updates
         private CheckBox _snapEdgesToggle;
+        private CheckBox _autoDockEdgesToggle;
         private CheckBox _lockToggle;
         private CheckBox _altDragToggle;
         private CheckBox _autoStartToggle;
@@ -131,8 +145,8 @@ namespace CatKeyboard.UI
             Action onResetPosition,
             Action onPreviewSound,
             Action<SoundProfileKind> onPreviewSoundProfile,
-            bool privacyHotkeyAvailable,
-            bool lockHotkeyAvailable,
+            Func<HotkeySlot, HotkeyRegState> getHotkeyState,
+            Action<bool> onHotkeyRecordingChanged,
             Action onRequestAppExit = null,
             UpdateReleaseInfo initialRelease = null,
             int initialTabIndex = -1)
@@ -145,9 +159,9 @@ namespace CatKeyboard.UI
             _onResetPosition = onResetPosition;
             _onPreviewSound = onPreviewSound;
             _onPreviewSoundProfile = onPreviewSoundProfile;
+            _getHotkeyState = getHotkeyState;
+            _onHotkeyRecordingChanged = onHotkeyRecordingChanged;
             _onRequestAppExit = onRequestAppExit;
-            _privacyHotkeyAvailable = privacyHotkeyAvailable;
-            _lockHotkeyAvailable = lockHotkeyAvailable;
             _cachedRelease = initialRelease;
 
             Title = "猫猫敲键盘 · 设置";
@@ -184,8 +198,10 @@ namespace CatKeyboard.UI
             };
             _statsRefreshTimer.Start();
 
+            Deactivated += delegate { CancelHotkeyRecording(); };
             Closed += delegate
             {
+                CancelHotkeyRecording();
                 if (_statsRefreshTimer != null) _statsRefreshTimer.Stop();
                 _settings.Save();
             };
@@ -440,6 +456,7 @@ namespace CatKeyboard.UI
         private void SelectTab(int index, bool persistTab)
         {
             if (index < 0 || index > 5) index = 0;
+            CancelHotkeyRecording();
             _activeTabIndex = index;
             if (persistTab && !_initializing && _settings.LastSettingsTab != index)
             {
@@ -518,6 +535,7 @@ namespace CatKeyboard.UI
                     _settings.ShiftMode = (idx == 0) ? ShiftMode.Auto : ShiftMode.Fixed;
                     OnSettingMutated();
                 })));
+            modeContent.Children.Add(BuildHotkeyRecorderRow("快速换猫快捷键", HotkeySlot.NextCat, HotkeyBinding.Empty));
             stack.Children.Add(MakeCard(modeContent));
 
             // Auto shift schedule & Day/Night breed pickers
@@ -818,7 +836,16 @@ namespace CatKeyboard.UI
                     _settings.PrivacyMaskStyle = (PrivacyMaskStyle)idx;
                     OnSettingMutated();
                 })));
-            privContent.Children.Add(MakeSettingRow("一键隐私快捷键", MakeKeyChip(_privacyHotkeyAvailable ? "Ctrl + Alt + P" : "不可用")));
+            privContent.Children.Add(BuildHotkeyRecorderRow("一键隐私快捷键", HotkeySlot.Privacy, HotkeyBinding.DefaultPrivacy));
+            TextBlock privNote = new TextBlock
+            {
+                Text = "密码框自动脱敏；管理员窗口等系统受限界面将自动静默保护",
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            privNote.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            privContent.Children.Add(privNote);
             stack.Children.Add(MakeCard(privContent));
 
             return stack;
@@ -835,6 +862,7 @@ namespace CatKeyboard.UI
             _volumeSlider = MakeSlider(0.05, 1.0, 0.05, "音效音量");
             _volumeSlider.ValueChanged += OnVolumeSliderChanged;
             mainSound.Children.Add(MakeSettingRow("主音量", MakeSliderPanel(_volumeSlider, _volumeValueText)));
+            mainSound.Children.Add(BuildHotkeyRecorderRow("一键静音快捷键", HotkeySlot.Mute, HotkeyBinding.Empty));
             stack.Children.Add(MakeCard(mainSound));
 
             StackPanel profileContent = new StackPanel();
@@ -1062,9 +1090,10 @@ namespace CatKeyboard.UI
             StackPanel winContent = new StackPanel();
             winContent.Children.Add(MakeCardTitle("桌面交互"));
             _snapEdgesToggle = MakeToggleRow(winContent, "拖拽贴边自动吸附");
+            _autoDockEdgesToggle = MakeToggleRow(winContent, "拖到左右屏边自动收起");
             _lockToggle = MakeToggleRow(winContent, "锁定位置并开启鼠标穿透");
             _altDragToggle = MakeToggleRow(winContent, "锁定时按住 Alt 临时拖拽");
-            winContent.Children.Add(MakeSettingRow("锁定穿透快捷键", MakeKeyChip(_lockHotkeyAvailable ? "Ctrl + Alt + L" : "不可用")));
+            winContent.Children.Add(BuildHotkeyRecorderRow("锁定穿透快捷键", HotkeySlot.Lock, HotkeyBinding.DefaultLock));
             stack.Children.Add(MakeCard(winContent));
 
             // GitHub Online Update card
@@ -1507,26 +1536,280 @@ namespace CatKeyboard.UI
             return btn;
         }
 
-        private Border MakeKeyChip(string shortcutText)
+        private UIElement BuildHotkeyRecorderRow(string label, HotkeySlot slot, HotkeyBinding defaultBinding)
         {
-            Border chip = new Border
+            StackPanel container = new StackPanel();
+
+            StackPanel controls = new StackPanel
             {
-                CornerRadius = new CornerRadius(6),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(9, 4, 9, 4)
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            chip.SetResourceReference(Border.BackgroundProperty, "BgControl");
-            chip.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            TextBlock tb = new TextBlock
+
+            Button captureBtn = CreateStyledButton("未设置", false);
+            captureBtn.Height = 27;
+            captureBtn.MinWidth = 112;
+            captureBtn.FontSize = 12;
+            captureBtn.FontFamily = new FontFamily("Consolas, Microsoft YaHei UI, Segoe UI");
+            captureBtn.Padding = new Thickness(10, 0, 10, 0);
+            AutomationProperties.SetName(captureBtn, label);
+
+            Button clearBtn = CreateStyledButton("清除", false);
+            clearBtn.Height = 27;
+            clearBtn.FontSize = 11.5;
+            clearBtn.Padding = new Thickness(8, 0, 8, 0);
+            clearBtn.Margin = new Thickness(6, 0, 0, 0);
+
+            Button resetBtn = null;
+            if (!defaultBinding.IsEmpty)
             {
-                Text = shortcutText,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                FontFamily = new FontFamily("Consolas, Segoe UI")
+                resetBtn = CreateStyledButton("默认", false);
+                resetBtn.Height = 27;
+                resetBtn.FontSize = 11.5;
+                resetBtn.Padding = new Thickness(8, 0, 8, 0);
+                resetBtn.Margin = new Thickness(6, 0, 0, 0);
+            }
+
+            controls.Children.Add(captureBtn);
+            controls.Children.Add(clearBtn);
+            if (resetBtn != null) controls.Children.Add(resetBtn);
+
+            TextBlock hintText = new TextBlock
+            {
+                FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 1, 0, 3),
+                Visibility = Visibility.Collapsed
             };
-            tb.SetResourceReference(TextBlock.ForegroundProperty, "TextInk");
-            chip.Child = tb;
-            return chip;
+            hintText.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+
+            HotkeyRecorderRow row = new HotkeyRecorderRow
+            {
+                Slot = slot,
+                DefaultBinding = defaultBinding,
+                CaptureButton = captureBtn,
+                ClearButton = clearBtn,
+                ResetButton = resetBtn,
+                HintText = hintText
+            };
+            _hotkeyRows.Add(row);
+
+            captureBtn.Click += delegate
+            {
+                if (_recordingSlot.HasValue && _recordingSlot.Value == row.Slot)
+                {
+                    CancelHotkeyRecording();
+                }
+                else
+                {
+                    BeginHotkeyRecording(row);
+                }
+            };
+            captureBtn.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                HandleHotkeyPreviewKeyDown(row, e);
+            };
+            captureBtn.LostKeyboardFocus += delegate
+            {
+                if (_recordingSlot.HasValue && _recordingSlot.Value == row.Slot)
+                {
+                    CancelHotkeyRecording();
+                }
+            };
+            clearBtn.Click += delegate
+            {
+                CancelHotkeyRecording();
+                SetHotkeyBinding(row.Slot, HotkeyBinding.Empty);
+                OnSettingMutated();
+            };
+            if (resetBtn != null)
+            {
+                resetBtn.Click += delegate
+                {
+                    CancelHotkeyRecording();
+                    if (IsBindingDuplicateForSlot(row.Slot, row.DefaultBinding))
+                    {
+                        row.HintText.Text = "默认快捷键与其他槽位冲突，请先调整";
+                        row.HintText.Visibility = Visibility.Visible;
+                        return;
+                    }
+                    SetHotkeyBinding(row.Slot, row.DefaultBinding);
+                    OnSettingMutated();
+                };
+            }
+
+            container.Children.Add(MakeSettingRow(label, controls));
+            container.Children.Add(hintText);
+            return container;
+        }
+
+        private HotkeyBinding GetHotkeyBinding(HotkeySlot slot)
+        {
+            switch (slot)
+            {
+                case HotkeySlot.Privacy: return _settings.PrivacyHotkey;
+                case HotkeySlot.Lock: return _settings.LockHotkey;
+                case HotkeySlot.Mute: return _settings.MuteHotkey;
+                case HotkeySlot.NextCat: return _settings.NextCatHotkey;
+                default: return HotkeyBinding.Empty;
+            }
+        }
+
+        private void SetHotkeyBinding(HotkeySlot slot, HotkeyBinding binding)
+        {
+            switch (slot)
+            {
+                case HotkeySlot.Privacy: _settings.PrivacyHotkey = binding; break;
+                case HotkeySlot.Lock: _settings.LockHotkey = binding; break;
+                case HotkeySlot.Mute: _settings.MuteHotkey = binding; break;
+                case HotkeySlot.NextCat: _settings.NextCatHotkey = binding; break;
+            }
+        }
+
+        private bool IsBindingDuplicateForSlot(HotkeySlot slot, HotkeyBinding candidate)
+        {
+            if (candidate.IsEmpty) return false;
+            HotkeySlot[] all = new HotkeySlot[] { HotkeySlot.Privacy, HotkeySlot.Lock, HotkeySlot.Mute, HotkeySlot.NextCat };
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] == slot) continue;
+                if (GetHotkeyBinding(all[i]).EqualsBinding(candidate)) return true;
+            }
+            return false;
+        }
+
+        private void BeginHotkeyRecording(HotkeyRecorderRow row)
+        {
+            CancelHotkeyRecording();
+            _recordingSlot = row.Slot;
+            if (_onHotkeyRecordingChanged != null)
+            {
+                _onHotkeyRecordingChanged(true);
+            }
+            row.CaptureButton.Content = "按下组合键...";
+            row.CaptureButton.SetResourceReference(Control.ForegroundProperty, "Accent");
+            row.HintText.Text = "Esc 取消 · Backspace 清空";
+            row.HintText.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            row.HintText.Visibility = Visibility.Visible;
+            row.CaptureButton.Focus();
+        }
+
+        private void CancelHotkeyRecording()
+        {
+            if (!_recordingSlot.HasValue) return;
+            _recordingSlot = null;
+            if (_onHotkeyRecordingChanged != null)
+            {
+                _onHotkeyRecordingChanged(false);
+            }
+            RefreshHotkeyStates();
+        }
+
+        private void HandleHotkeyPreviewKeyDown(HotkeyRecorderRow row, KeyEventArgs e)
+        {
+            if (!_recordingSlot.HasValue || _recordingSlot.Value != row.Slot) return;
+            e.Handled = true;
+
+            Key actualKey = (e.Key == Key.System) ? e.SystemKey : e.Key;
+            if (actualKey == Key.Escape)
+            {
+                CancelHotkeyRecording();
+                return;
+            }
+
+            uint mods = 0;
+            ModifierKeys km = Keyboard.Modifiers;
+            if ((km & ModifierKeys.Control) != 0) mods |= NativeMethods.MOD_CONTROL;
+            if ((km & ModifierKeys.Alt) != 0) mods |= NativeMethods.MOD_ALT;
+            if ((km & ModifierKeys.Shift) != 0) mods |= NativeMethods.MOD_SHIFT;
+            if ((km & ModifierKeys.Windows) != 0 ||
+                (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
+                (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0)
+            {
+                mods |= NativeMethods.MOD_WIN;
+            }
+
+            if ((actualKey == Key.Back || actualKey == Key.Delete) && mods == 0)
+            {
+                _recordingSlot = null;
+                SetHotkeyBinding(row.Slot, HotkeyBinding.Empty);
+                if (_onHotkeyRecordingChanged != null) _onHotkeyRecordingChanged(false);
+                OnSettingMutated();
+                return;
+            }
+
+            uint vk = (uint)KeyInterop.VirtualKeyFromKey(actualKey);
+            if (vk == 0 || KeyFormatter.IsModifier((int)vk))
+            {
+                return;
+            }
+
+            if (!HotkeyBinding.IsValidBinding(mods, vk))
+            {
+                row.HintText.Text = "请包含 Ctrl/Alt/Shift/Win 组合键";
+                row.HintText.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+                row.HintText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            HotkeyBinding candidate = new HotkeyBinding { Modifiers = mods, VirtualKey = vk };
+            if (IsBindingDuplicateForSlot(row.Slot, candidate))
+            {
+                row.HintText.Text = "与其他快捷键重复，请换一个组合";
+                row.HintText.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+                row.HintText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            _recordingSlot = null;
+            SetHotkeyBinding(row.Slot, candidate);
+            if (_onHotkeyRecordingChanged != null) _onHotkeyRecordingChanged(false);
+            OnSettingMutated();
+        }
+
+        public void RefreshHotkeyStates()
+        {
+            for (int i = 0; i < _hotkeyRows.Count; i++)
+            {
+                HotkeyRecorderRow row = _hotkeyRows[i];
+                HotkeyBinding binding = GetHotkeyBinding(row.Slot);
+                bool isRecording = _recordingSlot.HasValue && _recordingSlot.Value == row.Slot;
+                if (isRecording)
+                {
+                    row.CaptureButton.Content = "按下组合键...";
+                    row.CaptureButton.SetResourceReference(Control.ForegroundProperty, "Accent");
+                }
+                else
+                {
+                    HotkeyRegState state = _getHotkeyState != null ? _getHotkeyState(row.Slot) : HotkeyRegState.Unbound;
+                    if (binding.IsEmpty)
+                    {
+                        row.CaptureButton.Content = "未设置（点击录制）";
+                        row.CaptureButton.SetResourceReference(Control.ForegroundProperty, "TextMuted");
+                        row.HintText.Visibility = Visibility.Collapsed;
+                    }
+                    else if (state == HotkeyRegState.Conflict)
+                    {
+                        row.CaptureButton.Content = binding.FormatDisplay() + " · 冲突";
+                        row.CaptureButton.SetResourceReference(Control.ForegroundProperty, "Accent");
+                        row.HintText.Text = "已被其他应用占用，请点击重新录制";
+                        row.HintText.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+                        row.HintText.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        row.CaptureButton.Content = binding.FormatDisplay();
+                        row.CaptureButton.SetResourceReference(Control.ForegroundProperty, "TextInk");
+                        row.HintText.Visibility = Visibility.Collapsed;
+                    }
+                }
+
+                row.ClearButton.IsEnabled = !binding.IsEmpty;
+                if (row.ResetButton != null)
+                {
+                    row.ResetButton.IsEnabled = !binding.EqualsBinding(row.DefaultBinding);
+                }
+            }
         }
 
         private Slider MakeSlider(double min, double max, double tick, string name)
@@ -1618,6 +1901,7 @@ namespace CatKeyboard.UI
             _restReminderToggle.IsChecked = _settings.RestReminderEnabled;
 
             _snapEdgesToggle.IsChecked = _settings.SnapToEdges;
+            if (_autoDockEdgesToggle != null) _autoDockEdgesToggle.IsChecked = _settings.AutoDockToEdges;
             _lockToggle.IsChecked = _settings.IsLockedClickThrough;
             _altDragToggle.IsChecked = _settings.AltDragWhenLocked;
             _autoStartToggle.IsChecked = _settings.AutoStart;
@@ -1627,6 +1911,7 @@ namespace CatKeyboard.UI
             RefreshWardrobe();
             UpdateAllSelectionVisuals();
             UpdateControlsEnabledState();
+            RefreshHotkeyStates();
             RefreshStats();
 
             _initializing = false;
@@ -1761,6 +2046,7 @@ namespace CatKeyboard.UI
             _settings.SoundInteract = _soundInteractToggle.IsChecked == true;
             _settings.RestReminderEnabled = _restReminderToggle.IsChecked == true;
             _settings.SnapToEdges = _snapEdgesToggle.IsChecked == true;
+            if (_autoDockEdgesToggle != null) _settings.AutoDockToEdges = _autoDockEdgesToggle.IsChecked == true;
             _settings.IsLockedClickThrough = _lockToggle.IsChecked == true;
             _settings.AltDragWhenLocked = _altDragToggle.IsChecked == true;
             if (_autoUpdateToggle != null) _settings.AutoCheckUpdates = _autoUpdateToggle.IsChecked == true;
@@ -1779,6 +2065,7 @@ namespace CatKeyboard.UI
             }
 
             OnSettingMutated();
+            RefreshHotkeyStates();
             if (!wasSoundEnabled && _settings.SoundEnabled)
             {
                 TryPreviewSound();

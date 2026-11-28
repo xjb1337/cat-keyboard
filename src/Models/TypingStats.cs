@@ -31,10 +31,7 @@ namespace CatKeyboard.Models
         {
             get
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "CatKeyboard");
-                return Path.Combine(dir, "stats.json");
+                return Path.Combine(AppSettings.SettingsDirectory, "stats.json");
             }
         }
 

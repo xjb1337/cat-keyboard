@@ -226,17 +226,97 @@ try {
     $se.Dispose()
 
     $cat = [CatKeyboard.Visuals.CatCanvasRenderer]::new()
+    $catType = $cat.GetType()
+    $mouseTargetXField = $catType.GetField('_mouseTargetX', $instanceFlags)
+    $mouseActivityField = $catType.GetField('_mouseActivityTimer', $instanceFlags)
     $restingCursor = [Windows.Point]::new(202, 145)
     foreach ($frame in 1..580) {
         $cat.UpdateCursorPosition($restingCursor, $false)
-        if ($frame % 8 -eq 0) { $cat.OnMouseWheel(120) }
         $cat.Update(0.05)
     }
-    Assert-Equal $cat.IsSleeping $true 'Reading and a parked cursor allow sleep'
+    Assert-Equal $cat.IsSleeping $true 'Idle with a parked cursor allows sleep'
+    Assert-Equal $cat.CanThrottleFrameRate $true 'Sleeping idle renderer allows frame throttling'
+
+    # Tiny mouse jitter while sleeping must neither move the virtual mouse nor wake the cat
+    $cat.OnMouseMove(0.51, 0.50)
+    Assert-Equal $cat.IsSleeping $true 'Tiny mouse jitter keeps sleeping'
+    Assert-Equal $cat.CanThrottleFrameRate $true 'Tiny mouse jitter preserves frame throttling'
+    Assert-Equal ([double]$mouseTargetXField.GetValue($cat)) 0.0 'Tiny mouse jitter does not move desk mouse while asleep'
+
+    # Mouse wheel scrolling wakes the sleeping cat and activates the mouse paw
     $cat.OnMouseWheel(-120)
-    Assert-Equal $cat.IsSleeping $true 'A sleeping cat stays asleep on scroll'
+    Assert-Equal $cat.IsSleeping $false 'Mouse wheel scroll wakes sleeping cat'
+    Assert-Equal $cat.CanThrottleFrameRate $false 'Waking on scroll restores full frame rate'
+    Assert-Equal (([double]$mouseActivityField.GetValue($cat)) -gt 0.0) $true 'Mouse wheel scroll activates mouse paw'
+
+    # Put cat back to sleep and verify intentional mouse move wakes it
+    foreach ($frame in 1..580) {
+        $cat.UpdateCursorPosition($restingCursor, $false)
+        $cat.Update(0.05)
+    }
+    Assert-Equal $cat.IsSleeping $true 'Idle renderer returns to sleep after scroll'
+    $cat.OnMouseMove(0.65, 0.50)
+    Assert-Equal $cat.IsSleeping $false 'Intentional mouse movement wakes sleeping cat'
+    Assert-Equal $cat.CanThrottleFrameRate $false 'Waking on mouse move restores full frame rate'
+    Assert-Equal ([Math]::Round([double]$mouseTargetXField.GetValue($cat), 2)) 0.30 'Intentional mouse move updates desk mouse target'
+    Assert-Equal (([double]$mouseActivityField.GetValue($cat)) -gt 0.0) $true 'Intentional mouse move activates mouse paw'
+
+    # Put cat back to sleep and verify keystroke also wakes it
+    foreach ($frame in 1..580) {
+        $cat.UpdateCursorPosition($restingCursor, $false)
+        $cat.Update(0.05)
+    }
+    Assert-Equal $cat.IsSleeping $true 'Idle renderer returns to sleep'
     $cat.OnKeyDown(65)
     Assert-Equal $cat.IsSleeping $false 'First keystroke wakes the cat'
+    Assert-Equal $cat.CanThrottleFrameRate $false 'Waking immediately restores full frame rate'
+
+    # 5b. Smooth paw pursuit, heavy key jolt, drowsy/yawn transition, and all 5 breed portraits
+    $leftCurrXField = $catType.GetField('_leftCurrNormX', $instanceFlags)
+    $leftTargetXField = $catType.GetField('_leftTargetNormX', $instanceFlags)
+    $deskJoltField = $catType.GetField('_deskJolt', $instanceFlags)
+    $headBounceVelField = $catType.GetField('_headBounceVel', $instanceFlags)
+    $drowsyField = $catType.GetField('_drowsyBlend', $instanceFlags)
+    $yawnedField = $catType.GetField('_hasYawnedThisIdle', $instanceFlags)
+
+    $cat.OnKeyDown(81) # Q (far left)
+    $qTarget = [double]$leftTargetXField.GetValue($cat)
+    $qBefore = [double]$leftCurrXField.GetValue($cat)
+    Assert-Equal ([Math]::Abs($qBefore - $qTarget) -gt 0.01) $true 'Key press targets smoothly instead of teleporting'
+    foreach ($frame in 1..8) { $cat.Update(0.02) }
+    $qAfter = [double]$leftCurrXField.GetValue($cat)
+    Assert-Equal ([Math]::Abs($qAfter - $qTarget) -lt [Math]::Abs($qBefore - $qTarget)) $true 'Paw smoothly pursues new key position'
+
+    $cat.OnKeyDown(0x0D) # Enter
+    Assert-Equal (([double]$deskJoltField.GetValue($cat)) -gt 0.0) $true 'Enter key triggers desk micro-jolt'
+    Assert-Equal (([double]$headBounceVelField.GetValue($cat)) -gt 0.0) $true 'Enter key triggers spring head bounce'
+
+    # Advance from wake to ~21s idle: drowsy + yawn before sleep starts at 25s
+    $drowsyCat = [CatKeyboard.Visuals.CatCanvasRenderer]::new()
+    foreach ($frame in 1..420) {
+        $drowsyCat.UpdateCursorPosition($restingCursor, $false)
+        $drowsyCat.Update(0.05)
+    }
+    Assert-Equal $drowsyCat.IsSleeping $false 'Still in pre-sleep drowsy phase at 21s'
+    Assert-Equal (([double]$drowsyField.GetValue($drowsyCat)) -gt 0.2) $true 'Drowsy eyelids engage before sleep'
+    Assert-Equal ([bool]$yawnedField.GetValue($drowsyCat)) $true 'Cat yawns before falling asleep'
+
+    # Advance remaining 8s to 29s: sleeps cleanly and settles springs for frame throttling
+    foreach ($frame in 1..160) {
+        $drowsyCat.UpdateCursorPosition($restingCursor, $false)
+        $drowsyCat.Update(0.05)
+    }
+    Assert-Equal $drowsyCat.IsSleeping $true 'Sleeps after drowsy/yawn transition'
+    Assert-Equal $drowsyCat.CanThrottleFrameRate $true 'Springs and yawn settle cleanly in sleep'
+
+    $fullOutfit = [CatKeyboard.Models.CatOutfit]::new()
+    $fullOutfit.Glasses = $true
+    $fullOutfit.Bow = $true
+    $fullOutfit.Head = [CatKeyboard.Models.HeadwearKind]::MiniCrown
+    foreach ($b in [CatKeyboard.Models.CatCatalog]::AllBreeds) {
+        $portrait = $drowsyCat.CreateWardrobePortrait($b, $fullOutfit)
+        if ($null -eq $portrait) { throw "Portrait null for $b" }
+    }
 
     # 6. UpdateService semantic version comparison
     Assert-Equal ([CatKeyboard.Services.UpdateService]::NormalizeVersion('v2.1.0-beta.1')) '2.1.0' 'NormalizeVersion'
@@ -244,7 +324,87 @@ try {
     Assert-Equal ([CatKeyboard.Services.UpdateService]::CompareVersions('2.1.0', 'v2.1.0')) 0 'Version equal'
     Assert-Equal ([CatKeyboard.Services.UpdateService]::CompareVersions('2.0.0', '2.1.0') -lt 0) $true 'Version 2.0.0 < 2.1.0'
 
-    'Passed settings, backup, wardrobe migration, shifts, stats, save retry, reminders, icons, key sounds, sleep/wake, and update version checks.'
+    # 7. V4 customizable global hotkeys migration, round-trip, formatting & reset
+    $v3Json = '{"Scale":1.1,"V2Initialized":true,"V3Initialized":true}'
+    [IO.File]::WriteAllText($path, $v3Json, [Text.UTF8Encoding]::new($false))
+    $v4Upgraded = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $v4Upgraded.V4Initialized $true 'V4Initialized auto-migrated'
+    Assert-Equal $v4Upgraded.PrivacyHotkey.FormatDisplay() 'Ctrl + Alt + P' 'Default PrivacyHotkey migrated'
+    Assert-Equal $v4Upgraded.LockHotkey.FormatDisplay() 'Ctrl + Alt + L' 'Default LockHotkey migrated'
+    Assert-Equal $v4Upgraded.MuteHotkey.IsEmpty $true 'Default MuteHotkey empty'
+    Assert-Equal $v4Upgraded.NextCatHotkey.IsEmpty $true 'Default NextCatHotkey empty'
+
+    $customPriv = [CatKeyboard.Models.HotkeyBinding]::new()
+    $customPriv.Modifiers = [uint32](0x0002 -bor 0x0004)
+    $customPriv.VirtualKey = [uint32]0x50
+    $customMute = [CatKeyboard.Models.HotkeyBinding]::new()
+    $customMute.Modifiers = [uint32]0x0001
+    $customMute.VirtualKey = [uint32]0x4D
+    $v4Upgraded.PrivacyHotkey = $customPriv
+    $v4Upgraded.MuteHotkey = $customMute
+    $v4Upgraded.LockHotkey = [CatKeyboard.Models.HotkeyBinding]::Empty
+    $save.Invoke($v4Upgraded, @($path.psobject.BaseObject))
+    $v4Reloaded = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $v4Reloaded.PrivacyHotkey.FormatDisplay() 'Ctrl + Shift + P' 'Custom PrivacyHotkey round-trip'
+    Assert-Equal $v4Reloaded.MuteHotkey.FormatDisplay() 'Alt + M' 'Custom MuteHotkey round-trip'
+    Assert-Equal $v4Reloaded.LockHotkey.IsEmpty $true 'Cleared LockHotkey stays empty'
+    Assert-Equal ([CatKeyboard.Models.HotkeyBinding]::IsValidBinding(0, 0xA2)) $false 'Bare modifier rejected'
+    Assert-Equal ([CatKeyboard.Models.HotkeyBinding]::IsValidBinding(0, 0x77)) $true 'Function key F8 allowed'
+    $v4Reloaded.ResetToDefaults($true)
+    Assert-Equal $v4Reloaded.PrivacyHotkey.FormatDisplay() 'Ctrl + Alt + P' 'Reset restores PrivacyHotkey'
+    Assert-Equal $v4Reloaded.LockHotkey.FormatDisplay() 'Ctrl + Alt + L' 'Reset restores LockHotkey'
+
+    # 8. Portable-aware StatsFilePath, PrivacyGuard distinction & GlobalInputHook modifier reconciliation
+    Assert-Equal ([IO.Path]::GetDirectoryName([CatKeyboard.Models.StatsStore]::StatsFilePath)) ([CatKeyboard.Models.AppSettings]::SettingsDirectory) 'StatsStore shares SettingsDirectory'
+
+    $pg = [CatKeyboard.Services.PrivacyGuard]::new()
+    Assert-Equal $pg.IsPasswordFocused $true 'PrivacyGuard fails closed initially'
+    Assert-Equal $pg.IsConfirmedPasswordField $false 'Unverified focus does not confirm password field'
+    $pg.Dispose()
+
+    $reconcile = [CatKeyboard.Services.GlobalInputHook].GetMethod('ReconcileModifierFlag', [Reflection.BindingFlags]'Static,NonPublic')
+    Assert-Equal ($reconcile.Invoke($null, @($true, $false))) $false 'Stale modifier cleared when OS key is up'
+    Assert-Equal ($reconcile.Invoke($null, @($true, $true))) $true 'Active modifier retained when OS key is down'
+
+    # 9. V5 AutoDockToEdges migration/persistence, EdgeDockHelper & CatCanvasRenderer peeking mode
+    $v4OnlyJson = '{"Scale":1.0,"V2Initialized":true,"V3Initialized":true,"V4Initialized":true}'
+    [IO.File]::WriteAllText($path, $v4OnlyJson, [Text.UTF8Encoding]::new($false))
+    $v5Upgraded = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $v5Upgraded.V5Initialized $true 'V5Initialized auto-migrated'
+    Assert-Equal $v5Upgraded.AutoDockToEdges $true 'Default AutoDockToEdges is true'
+    $v5Upgraded.AutoDockToEdges = $false
+    $save.Invoke($v5Upgraded, @($path.psobject.BaseObject))
+    $v5Reloaded = $load.Invoke($null, @($path.psobject.BaseObject))
+    Assert-Equal $v5Reloaded.AutoDockToEdges $false 'AutoDockToEdges false round-trip'
+    $v5Reloaded.ResetToDefaults($true)
+    Assert-Equal $v5Reloaded.AutoDockToEdges $true 'Reset restores AutoDockToEdges'
+
+    $leftScreen = [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)
+    $rightScreen = [System.Drawing.Rectangle]::new(1920, 0, 1920, 1080)
+    $singleScreens = [System.Drawing.Rectangle[]]@($leftScreen)
+    $dualScreens = [System.Drawing.Rectangle[]]@($leftScreen, $rightScreen)
+
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::DetectEdgeDockTrigger(-25, 410, 0, 1920, 200, $leftScreen, $singleScreens, 500)) ([CatKeyboard.Models.EdgeDockSide]::Left) 'Overdrag left triggers Left dock'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::DetectEdgeDockTrigger(1540, 410, 0, 1920, 1700, $leftScreen, $singleScreens, 500)) ([CatKeyboard.Models.EdgeDockSide]::Right) 'Overdrag right triggers Right dock'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::DetectEdgeDockTrigger(0, 410, 0, 1920, 200, $leftScreen, $singleScreens, 500)) ([CatKeyboard.Models.EdgeDockSide]::None) 'Snapped at edge without overdrag stays expanded'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::DetectEdgeDockTrigger(1540, 410, 0, 1920, 1919, $leftScreen, $dualScreens, 500)) ([CatKeyboard.Models.EdgeDockSide]::None) 'Shared seam between dual monitors does not dock'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::DetectEdgeDockTrigger(3440, 410, 1920, 3840, 3838, $rightScreen, $dualScreens, 500)) ([CatKeyboard.Models.EdgeDockSide]::Right) 'Outer edge of secondary monitor docks Right'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::ComputePopOutLeft([CatKeyboard.Models.EdgeDockSide]::Left, 0, 1920, 410)) 14 'PopOut Left keeps 14 DIP margin'
+    Assert-Equal ([CatKeyboard.Services.EdgeDockHelper]::ComputePopOutLeft([CatKeyboard.Models.EdgeDockSide]::Right, 0, 1920, 410)) 1496 'PopOut Right keeps 14 DIP margin'
+
+    $cat.DockSide = [CatKeyboard.Models.EdgeDockSide]::Right
+    Assert-Equal $cat.Width 76 'Docked peek width'
+    Assert-Equal $cat.Height 132 'Docked peek height'
+    $cat.Update(0.05)
+    $cat.UpdatePeekHover([Windows.Point]::new(40, 66), $true)
+    Assert-Equal $cat.CanThrottleFrameRate $false 'Hovered peek stays responsive at full frame rate'
+    $cat.DockSide = [CatKeyboard.Models.EdgeDockSide]::None
+    $cat.TriggerPopOutBounce()
+    Assert-Equal $cat.Width 410 'Undocked width restored'
+    Assert-Equal $cat.Height 346 'Undocked height restored'
+    Assert-Equal $cat.IsSleeping $false 'Pop-out wakes cat'
+
+    'Passed settings, backup, wardrobe migration, shifts, stats, save retry, reminders, icons, key sounds, sleep/wake, hotkeys, privacy, edge docking, and update version checks.'
 }
 finally {
     if (Test-Path $path) { [IO.File]::Delete($path) }

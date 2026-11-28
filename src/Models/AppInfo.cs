@@ -3,15 +3,15 @@ using System.Reflection;
 [assembly: AssemblyTitle("猫猫敲键盘 (CatKeyboard)")]
 [assembly: AssemblyProduct("CatKeyboard")]
 [assembly: AssemblyDescription("Lightweight pure-vector desktop cat keyboard widget")]
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
-[assembly: AssemblyInformationalVersion("2.2.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly: AssemblyInformationalVersion("2.3.0")]
 
 namespace CatKeyboard.Models
 {
     public static class AppInfo
     {
-        public const string Version = "2.2.0";
+        public const string Version = "2.3.0";
         public const string GitHubOwner = "xjb1337";
         public const string GitHubRepo = "cat-keyboard";
         public const string WindowsAssetName = "CatKeyboard.exe";

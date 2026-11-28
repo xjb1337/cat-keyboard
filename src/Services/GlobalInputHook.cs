@@ -145,6 +145,7 @@ namespace CatKeyboard.Services
                         lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
                     int vk = (int)info.vkCode;
                     UpdateModifiers(vk, isDown);
+                    ReconcileStaleModifiers(vk);
 
                     if (_events.Count < 256)
                     {
@@ -183,6 +184,59 @@ namespace CatKeyboard.Services
                 case 0x10: _lShift = isDown; break;
                 case 0x5B: _lWin = isDown; break;
                 case 0x5C: _rWin = isDown; break;
+            }
+        }
+
+        internal static bool ReconcileModifierFlag(bool trackedDown, bool osAsyncDown)
+        {
+            return trackedDown && osAsyncDown;
+        }
+
+        public void ResetModifiers()
+        {
+            _lCtrl = false;
+            _rCtrl = false;
+            _lAlt = false;
+            _rAlt = false;
+            _lShift = false;
+            _rShift = false;
+            _lWin = false;
+            _rWin = false;
+        }
+
+        private void ReconcileStaleModifiers(int currentVk)
+        {
+            if (_lCtrl && currentVk != NativeMethods.VK_LCONTROL && currentVk != 0x11)
+            {
+                _lCtrl = ReconcileModifierFlag(_lCtrl, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LCONTROL) & 0x8000) != 0);
+            }
+            if (_rCtrl && currentVk != NativeMethods.VK_RCONTROL)
+            {
+                _rCtrl = ReconcileModifierFlag(_rCtrl, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RCONTROL) & 0x8000) != 0);
+            }
+            if (_lAlt && currentVk != NativeMethods.VK_LMENU && currentVk != 0x12)
+            {
+                _lAlt = ReconcileModifierFlag(_lAlt, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LMENU) & 0x8000) != 0);
+            }
+            if (_rAlt && currentVk != NativeMethods.VK_RMENU)
+            {
+                _rAlt = ReconcileModifierFlag(_rAlt, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RMENU) & 0x8000) != 0);
+            }
+            if (_lShift && currentVk != NativeMethods.VK_LSHIFT && currentVk != 0x10)
+            {
+                _lShift = ReconcileModifierFlag(_lShift, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LSHIFT) & 0x8000) != 0);
+            }
+            if (_rShift && currentVk != NativeMethods.VK_RSHIFT)
+            {
+                _rShift = ReconcileModifierFlag(_rShift, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RSHIFT) & 0x8000) != 0);
+            }
+            if (_lWin && currentVk != NativeMethods.VK_LWIN)
+            {
+                _lWin = ReconcileModifierFlag(_lWin, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0);
+            }
+            if (_rWin && currentVk != NativeMethods.VK_RWIN)
+            {
+                _rWin = ReconcileModifierFlag(_rWin, (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0);
             }
         }
 

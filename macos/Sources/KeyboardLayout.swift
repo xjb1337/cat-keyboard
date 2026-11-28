@@ -34,6 +34,10 @@ final class FullKeyboardModel {
     private(set) var keys: [KeyCapSpec] = []
     private var codeMap: [Int: KeyCapSpec] = [:]
 
+    var hasActiveGlow: Bool {
+        keys.contains { $0.isHeld || $0.glow > 0.01 }
+    }
+
     init() {
         buildMacAnsiLayout()
     }
@@ -165,6 +169,29 @@ enum MacKeyFormatter {
     static func pawSide(for keyCode: Int) -> PawSide {
         if keyCode == kVK_Space { return .either }
         return leftKeys.contains(keyCode) ? .left : .right
+    }
+
+    static func isModifierKeyCode(_ keyCode: Int) -> Bool {
+        switch keyCode {
+        case kVK_Shift, kVK_RightShift,
+             kVK_Control, kVK_RightControl,
+             kVK_Option, kVK_RightOption,
+             kVK_Command, kVK_RightCommand,
+             kVK_CapsLock, kVK_Function:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isFunctionKeyCode(_ keyCode: Int) -> Bool {
+        switch keyCode {
+        case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+             kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12:
+            return true
+        default:
+            return false
+        }
     }
 
     static func keyLabel(for keyCode: Int, model: FullKeyboardModel) -> String {

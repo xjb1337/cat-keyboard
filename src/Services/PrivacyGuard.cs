@@ -8,12 +8,18 @@ namespace CatKeyboard.Services
     {
         private AutomationFocusChangedEventHandler _focusHandler;
         private volatile bool _isPasswordFocused = true;
+        private volatile bool _isConfirmedPasswordField;
         private volatile bool _isManualPrivacy;
         private volatile bool _disposed;
 
         public bool IsPasswordFocused
         {
             get { return _isPasswordFocused; }
+        }
+
+        public bool IsConfirmedPasswordField
+        {
+            get { return _isConfirmedPasswordField; }
         }
 
         public bool IsManualPrivacy
@@ -48,6 +54,7 @@ namespace CatKeyboard.Services
             catch
             {
                 _isPasswordFocused = true;
+                _isConfirmedPasswordField = false;
             }
         }
 
@@ -55,6 +62,7 @@ namespace CatKeyboard.Services
         {
             if (_disposed) return;
             _isPasswordFocused = true;
+            _isConfirmedPasswordField = false;
             try
             {
                 AutomationElement element = sender as AutomationElement;
@@ -63,6 +71,7 @@ namespace CatKeyboard.Services
             catch
             {
                 _isPasswordFocused = true;
+                _isConfirmedPasswordField = false;
             }
         }
 
@@ -71,6 +80,7 @@ namespace CatKeyboard.Services
             if (element == null)
             {
                 _isPasswordFocused = true;
+                _isConfirmedPasswordField = false;
                 return;
             }
 
@@ -80,34 +90,44 @@ namespace CatKeyboard.Services
                 if (val is bool && (bool)val)
                 {
                     _isPasswordFocused = true;
+                    _isConfirmedPasswordField = true;
                     return;
                 }
 
-                // Fallback: check AutomationId / Name heuristic for custom password inputs
+                // Fallback: check Name / AutomationId heuristic for custom password inputs
                 object nameObj = element.GetCurrentPropertyValue(AutomationElement.NameProperty, true);
+                object idObj = element.GetCurrentPropertyValue(AutomationElement.AutomationIdProperty, true);
                 string name = nameObj as string;
-                if (!string.IsNullOrEmpty(name))
+                string autoId = idObj as string;
+                if (ContainsPasswordHint(name) || ContainsPasswordHint(autoId))
                 {
-                    string lower = name.ToLowerInvariant();
-                    if (lower.Contains("password") || lower.Contains("密码") || lower.Contains("口令"))
+                    object ctObj = element.GetCurrentPropertyValue(AutomationElement.ControlTypeProperty, true);
+                    ControlType ct = ctObj as ControlType;
+                    if (ct == ControlType.Edit)
                     {
-                        object ctObj = element.GetCurrentPropertyValue(AutomationElement.ControlTypeProperty, true);
-                        ControlType ct = ctObj as ControlType;
-                        if (ct == ControlType.Edit)
-                        {
-                            _isPasswordFocused = true;
-                            return;
-                        }
+                        _isPasswordFocused = true;
+                        _isConfirmedPasswordField = true;
+                        return;
                     }
                 }
             }
             catch
             {
                 _isPasswordFocused = true;
+                _isConfirmedPasswordField = false;
                 return;
             }
 
             _isPasswordFocused = false;
+            _isConfirmedPasswordField = false;
+        }
+
+        private static bool ContainsPasswordHint(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string lower = text.ToLowerInvariant();
+            return lower.Contains("password") || lower.Contains("passcode") ||
+                   lower.Contains("密码") || lower.Contains("口令");
         }
 
         public void Dispose()

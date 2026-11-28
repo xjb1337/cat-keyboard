@@ -90,6 +90,83 @@ namespace CatKeyboard.Models
         }
     }
 
+    [DataContract]
+    public struct HotkeyBinding
+    {
+        [DataMember] public uint Modifiers { get; set; }
+        [DataMember] public uint VirtualKey { get; set; }
+
+        public bool IsEmpty
+        {
+            get { return VirtualKey == 0; }
+        }
+
+        public static HotkeyBinding Empty
+        {
+            get { return new HotkeyBinding { Modifiers = 0, VirtualKey = 0 }; }
+        }
+
+        public static HotkeyBinding DefaultPrivacy
+        {
+            get { return new HotkeyBinding { Modifiers = 0x0002u | 0x0001u, VirtualKey = 0x50u }; }
+        }
+
+        public static HotkeyBinding DefaultLock
+        {
+            get { return new HotkeyBinding { Modifiers = 0x0002u | 0x0001u, VirtualKey = 0x4Cu }; }
+        }
+
+        public bool EqualsBinding(HotkeyBinding other)
+        {
+            if (IsEmpty && other.IsEmpty) return true;
+            return Modifiers == other.Modifiers && VirtualKey == other.VirtualKey;
+        }
+
+        public override bool Equals(object obj)
+        {
+            if (!(obj is HotkeyBinding)) return false;
+            return EqualsBinding((HotkeyBinding)obj);
+        }
+
+        public override int GetHashCode()
+        {
+            if (IsEmpty) return 0;
+            return (int)((Modifiers << 16) ^ VirtualKey);
+        }
+
+        public static bool IsValidBinding(uint modifiers, uint vk)
+        {
+            if (vk == 0) return true;
+            if (CatKeyboard.Services.KeyFormatter.IsModifier((int)vk)) return false;
+            if ((modifiers & 0x000Fu) != 0) return true;
+            return vk >= 0x70u && vk <= 0x7Bu;
+        }
+
+        public string FormatDisplay()
+        {
+            if (IsEmpty) return "未设置";
+            List<string> parts = new List<string>(5);
+            if ((Modifiers & 0x0002u) != 0) parts.Add("Ctrl");
+            if ((Modifiers & 0x0008u) != 0) parts.Add("Win");
+            if ((Modifiers & 0x0001u) != 0) parts.Add("Alt");
+            if ((Modifiers & 0x0004u) != 0) parts.Add("Shift");
+            string keyName = CatKeyboard.Services.KeyFormatter.GetSingleKeyName((int)VirtualKey);
+            if (string.IsNullOrEmpty(keyName))
+            {
+                keyName = string.Format("Key {0:X2}", VirtualKey);
+            }
+            parts.Add(keyName);
+            return string.Join(" + ", parts.ToArray());
+        }
+    }
+
+    public enum EdgeDockSide
+    {
+        None = 0,
+        Left = 1,
+        Right = 2
+    }
+
     public enum FullscreenBehavior
     {
         HideAndMute = 0,
@@ -244,6 +321,17 @@ namespace CatKeyboard.Models
         [DataMember] public bool AutoCheckUpdates { get; set; }
         [DataMember] public string SkippedUpdateVersion { get; set; }
 
+        // V4 customizable global hotkeys (non-destructive migration)
+        [DataMember] public bool V4Initialized { get; set; }
+        [DataMember] public HotkeyBinding PrivacyHotkey { get; set; }
+        [DataMember] public HotkeyBinding LockHotkey { get; set; }
+        [DataMember] public HotkeyBinding MuteHotkey { get; set; }
+        [DataMember] public HotkeyBinding NextCatHotkey { get; set; }
+
+        // V5 edge docking preference (non-destructive migration)
+        [DataMember] public bool V5Initialized { get; set; }
+        [DataMember] public bool AutoDockToEdges { get; set; }
+
         private static readonly object SaveLock = new object();
 
         public ShiftMode ShiftMode
@@ -349,6 +437,8 @@ namespace CatKeyboard.Models
 
             ApplyV2Defaults();
             ApplyV3Defaults();
+            ApplyV4Defaults();
+            ApplyV5Defaults();
         }
 
         private void ApplyV2Defaults()
@@ -379,6 +469,21 @@ namespace CatKeyboard.Models
             SkippedUpdateVersion = string.Empty;
         }
 
+        private void ApplyV4Defaults()
+        {
+            V4Initialized = true;
+            PrivacyHotkey = HotkeyBinding.DefaultPrivacy;
+            LockHotkey = HotkeyBinding.DefaultLock;
+            MuteHotkey = HotkeyBinding.Empty;
+            NextCatHotkey = HotkeyBinding.Empty;
+        }
+
+        private void ApplyV5Defaults()
+        {
+            V5Initialized = true;
+            AutoDockToEdges = true;
+        }
+
         public void ResetToDefaults(bool preserveWindowPosition)
         {
             double? savedLeft = preserveWindowPosition ? WindowLeft : null;
@@ -407,6 +512,8 @@ namespace CatKeyboard.Models
 
             ApplyV2Defaults();
             ApplyV3Defaults();
+            ApplyV4Defaults();
+            ApplyV5Defaults();
 
             WindowLeft = savedLeft;
             WindowTop = savedTop;
@@ -530,6 +637,14 @@ namespace CatKeyboard.Models
                         if (!loaded.V3Initialized)
                         {
                             loaded.ApplyV3Defaults();
+                        }
+                        if (!loaded.V4Initialized)
+                        {
+                            loaded.ApplyV4Defaults();
+                        }
+                        if (!loaded.V5Initialized)
+                        {
+                            loaded.ApplyV5Defaults();
                         }
                         loaded.Clamp();
                         return loaded;
@@ -658,6 +773,24 @@ namespace CatKeyboard.Models
             if (RestReminderMinutes > 180) RestReminderMinutes = 180;
             if (LastSettingsTab < 0 || LastSettingsTab > 5) LastSettingsTab = 0;
             if (SkippedUpdateVersion == null) SkippedUpdateVersion = string.Empty;
+            PrivacyHotkey = SanitizeHotkey(PrivacyHotkey);
+            LockHotkey = SanitizeHotkey(LockHotkey);
+            MuteHotkey = SanitizeHotkey(MuteHotkey);
+            NextCatHotkey = SanitizeHotkey(NextCatHotkey);
+        }
+
+        private static HotkeyBinding SanitizeHotkey(HotkeyBinding binding)
+        {
+            uint mods = binding.Modifiers & 0x000Fu;
+            if (!HotkeyBinding.IsValidBinding(mods, binding.VirtualKey))
+            {
+                return HotkeyBinding.Empty;
+            }
+            if (binding.VirtualKey == 0)
+            {
+                return HotkeyBinding.Empty;
+            }
+            return new HotkeyBinding { Modifiers = mods, VirtualKey = binding.VirtualKey };
         }
     }
 }

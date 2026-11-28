@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using CatKeyboard.Models;
 using CatKeyboard.Services;
 using CatKeyboard.Visuals;
@@ -14,12 +15,27 @@ using WinForms = System.Windows.Forms;
 
 namespace CatKeyboard.UI
 {
+    public enum HotkeySlot
+    {
+        Privacy = 0,
+        Lock = 1,
+        Mute = 2,
+        NextCat = 3
+    }
+
+    public enum HotkeyRegState
+    {
+        Unbound = 0,
+        Registered = 1,
+        Conflict = 2
+    }
+
     public sealed class MainWindow : Window
     {
         private const int PrivacyHotkeyId = 9001;
         private const int LockHotkeyId = 9002;
-        private const uint VkP = 0x50;
-        private const uint VkL = 0x4C;
+        private const int MuteHotkeyId = 9003;
+        private const int NextCatHotkeyId = 9004;
         private const double EdgeSnapThreshold = 18.0;
 
         private readonly AppSettings _settings;
@@ -37,13 +53,16 @@ namespace CatKeyboard.UI
         private SettingsWindow _settingsWindow;
 
         private long _lastFrameTick;
+        private long _lastRenderedTick;
         private long _lastStatsTick;
         private readonly HashSet<int> _pressedKeys = new HashSet<int>();
         private int _pendingSoloModifierVk;
         private bool _isCursorOnCatInteractive;
         private bool _isExiting;
-        private bool _privacyHotkeyAvailable;
-        private bool _lockHotkeyAvailable;
+        private readonly HotkeyRegState[] _hotkeyStates = new HotkeyRegState[4];
+        private bool _hotkeysPausedForRecording;
+        private bool _isRenderingHooked;
+        private DispatcherTimer _hiddenInputTimer;
         private bool _isAltTempUnlocked;
         private bool _isDraggingWindow;
         private bool _isFullscreenSuppressed;
@@ -51,19 +70,59 @@ namespace CatKeyboard.UI
         private UpdateReleaseInfo _latestUpdate;
         private DispatcherTimer _startupUpdateTimer;
 
+        private EdgeDockSide _dockSide = EdgeDockSide.None;
+        private bool _isDockAnimating;
+        private double _animTimer;
+        private double _animDuration;
+        private double _animStartLeft;
+        private double _animTargetLeft;
+        private bool _animIsDockingIn;
+        private EdgeDockSide _pendingDockSide;
+        private double _pendingDockCenterY;
+        private bool _isDraggingDocked;
+        private Point _dockDragStartScreenDip;
+        private double _dockDragStartTop;
+        private bool _dockDragMoved;
+
+        private bool IsSoundSuppressed
+        {
+            get { return _isFullscreenSuppressed || _dockSide != EdgeDockSide.None; }
+        }
+
         private bool KeyboardProtected()
         {
             return _privacyGuard.IsManualPrivacy || (_settings.PrivacyAutoPassword && _privacyGuard.IsPasswordFocused);
         }
 
+        private string FormatMenuLabel(string baseName, HotkeySlot slot, HotkeyBinding binding)
+        {
+            if (!binding.IsEmpty && GetHotkeyState(slot) == HotkeyRegState.Registered)
+            {
+                return baseName + " (" + binding.FormatDisplay() + ")";
+            }
+            return baseName;
+        }
+
         private string PrivacyMenuLabel
         {
-            get { return _privacyHotkeyAvailable ? "隐私模式 (Ctrl+Alt+P)" : "隐私模式"; }
+            get { return FormatMenuLabel("隐私模式", HotkeySlot.Privacy, _settings.PrivacyHotkey); }
         }
 
         private string LockMenuLabel
         {
-            get { return _lockHotkeyAvailable ? "锁定穿透 (Ctrl+Alt+L)" : "锁定位置与鼠标穿透"; }
+            get
+            {
+                if (!_settings.LockHotkey.IsEmpty && GetHotkeyState(HotkeySlot.Lock) == HotkeyRegState.Registered)
+                {
+                    return "锁定穿透 (" + _settings.LockHotkey.FormatDisplay() + ")";
+                }
+                return "锁定位置与鼠标穿透";
+            }
+        }
+
+        private string SoundMenuLabel
+        {
+            get { return FormatMenuLabel("开启音效", HotkeySlot.Mute, _settings.MuteHotkey); }
         }
 
         public MainWindow()
@@ -97,6 +156,9 @@ namespace CatKeyboard.UI
             RestoreOrDefaultPosition();
 
             MouseLeftButtonDown += OnWindowMouseLeftButtonDown;
+            MouseMove += OnWindowMouseMove;
+            MouseLeftButtonUp += OnWindowMouseLeftButtonUp;
+            LostMouseCapture += delegate { _isDraggingDocked = false; _renderer.PeekPullOffset = 0.0; };
             MouseRightButtonUp += OnWindowMouseRightButtonUp;
 
             _privacyGuard = new PrivacyGuard();
@@ -155,17 +217,67 @@ namespace CatKeyboard.UI
                 ClampPositionToScreen();
             }
 
-            _privacyHotkeyAvailable = NativeMethods.RegisterHotKey(
-                hwnd,
-                PrivacyHotkeyId,
-                NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
-                VkP);
+            ReRegisterAllHotkeys();
+        }
 
-            _lockHotkeyAvailable = NativeMethods.RegisterHotKey(
-                hwnd,
-                LockHotkeyId,
-                NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
-                VkL);
+        private HotkeyRegState GetHotkeyState(HotkeySlot slot)
+        {
+            int idx = (int)slot;
+            if (idx < 0 || idx >= _hotkeyStates.Length) return HotkeyRegState.Unbound;
+            return _hotkeyStates[idx];
+        }
+
+        private void SetHotkeysPausedForRecording(bool paused)
+        {
+            if (_hotkeysPausedForRecording == paused) return;
+            _hotkeysPausedForRecording = paused;
+            ReRegisterAllHotkeys();
+        }
+
+        private void ReRegisterAllHotkeys()
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            int[] ids = new int[] { PrivacyHotkeyId, LockHotkeyId, MuteHotkeyId, NextCatHotkeyId };
+            for (int i = 0; i < ids.Length; i++)
+            {
+                NativeMethods.UnregisterHotKey(hwnd, ids[i]);
+            }
+
+            HotkeyBinding[] bindings = new HotkeyBinding[]
+            {
+                _settings.PrivacyHotkey,
+                _settings.LockHotkey,
+                _settings.MuteHotkey,
+                _settings.NextCatHotkey
+            };
+
+            if (_hotkeysPausedForRecording)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    _hotkeyStates[i] = bindings[i].IsEmpty ? HotkeyRegState.Unbound : HotkeyRegState.Registered;
+                }
+                return;
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                if (bindings[i].IsEmpty)
+                {
+                    _hotkeyStates[i] = HotkeyRegState.Unbound;
+                }
+                else
+                {
+                    bool ok = NativeMethods.RegisterHotKey(
+                        hwnd,
+                        ids[i],
+                        bindings[i].Modifiers | NativeMethods.MOD_NOREPEAT,
+                        bindings[i].VirtualKey);
+                    _hotkeyStates[i] = ok ? HotkeyRegState.Registered : HotkeyRegState.Conflict;
+                }
+            }
         }
 
         private void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -175,9 +287,13 @@ namespace CatKeyboard.UI
             _inputHook.Start();
             _shiftTimer.Start();
 
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
             _lastFrameTick = Stopwatch.GetTimestamp();
+            _lastRenderedTick = 0;
             _lastStatsTick = _lastFrameTick;
-            CompositionTarget.Rendering += OnCompositionRendering;
+            SetRenderingLoopActive(true);
 
             string icon = CatCatalog.IsDarkMood(_renderer.CurrentVariant) ? "☾ " : "☀ ";
             _renderer.ShowBubble(icon + CatCatalog.GetShortName(_renderer.CurrentVariant) + "就位!", BubbleKind.Shift, false);
@@ -231,8 +347,11 @@ namespace CatKeyboard.UI
                 return;
             }
 
-            CompositionTarget.Rendering -= OnCompositionRendering;
+            SetRenderingLoopActive(false);
+            StopHiddenInputTimer();
             _shiftTimer.Stop();
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             if (_startupUpdateTimer != null)
             {
                 _startupUpdateTimer.Stop();
@@ -247,6 +366,8 @@ namespace CatKeyboard.UI
             {
                 NativeMethods.UnregisterHotKey(_hwndSource.Handle, PrivacyHotkeyId);
                 NativeMethods.UnregisterHotKey(_hwndSource.Handle, LockHotkeyId);
+                NativeMethods.UnregisterHotKey(_hwndSource.Handle, MuteHotkeyId);
+                NativeMethods.UnregisterHotKey(_hwndSource.Handle, NextCatHotkeyId);
                 _hwndSource.RemoveHook(WndProc);
             }
 
@@ -286,24 +407,145 @@ namespace CatKeyboard.UI
                     ToggleLockClickThrough();
                     handled = true;
                 }
+                else if (id == MuteHotkeyId)
+                {
+                    ToggleSoundEnabled();
+                    handled = true;
+                }
+                else if (id == NextCatHotkeyId)
+                {
+                    CycleNextCat();
+                    handled = true;
+                }
             }
             return IntPtr.Zero;
+        }
+
+        private void SetRenderingLoopActive(bool active)
+        {
+            if (_isRenderingHooked == active) return;
+            _isRenderingHooked = active;
+            if (active)
+            {
+                _lastFrameTick = Stopwatch.GetTimestamp();
+                _lastRenderedTick = 0;
+                CompositionTarget.Rendering += OnCompositionRendering;
+            }
+            else
+            {
+                CompositionTarget.Rendering -= OnCompositionRendering;
+            }
+        }
+
+        private void StartHiddenInputTimer()
+        {
+            if (_hiddenInputTimer == null)
+            {
+                _hiddenInputTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+                _hiddenInputTimer.Tick += OnHiddenInputTimerTick;
+            }
+            if (!_hiddenInputTimer.IsEnabled)
+            {
+                _hiddenInputTimer.Start();
+            }
+        }
+
+        private void StopHiddenInputTimer()
+        {
+            if (_hiddenInputTimer != null && _hiddenInputTimer.IsEnabled)
+            {
+                _hiddenInputTimer.Stop();
+            }
+        }
+
+        private void OnHiddenInputTimerTick(object sender, EventArgs e)
+        {
+            long nowTick = Stopwatch.GetTimestamp();
+            double dummyX, dummyY;
+            long dummyMoveTick;
+            _inputHook.ConsumeMousePosition(out dummyX, out dummyY, out dummyMoveTick);
+
+            InputEvent ev;
+            while (_inputHook.TryDequeue(out ev))
+            {
+                AdvanceStatsTo(Math.Min(ev.TimestampTicks, nowTick));
+                if (ev.Kind == InputEventKind.KeyDown)
+                {
+                    if (ev.ProtectedKey || KeyboardProtected())
+                    {
+                        _statsTracker.RecordKeyPress();
+                    }
+                    else if (_pressedKeys.Add(ev.PhysicalKey))
+                    {
+                        _statsTracker.RecordKeyPress();
+                    }
+                }
+                else if (ev.Kind == InputEventKind.KeyUp)
+                {
+                    _pressedKeys.Remove(ev.PhysicalKey);
+                }
+                else if (ev.Kind == InputEventKind.MouseDown)
+                {
+                    _statsTracker.RecordMouseClick();
+                }
+            }
+            AdvanceStatsTo(nowTick);
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_isExiting) return;
+                if (_dockSide != EdgeDockSide.None)
+                {
+                    RealignDockedWindowOrPopOut();
+                    return;
+                }
+                ClampPositionToScreen();
+                SaveWindowPosition();
+            }));
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != PowerModes.Resume) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_isExiting) return;
+                _pressedKeys.Clear();
+                _pendingSoloModifierVk = 0;
+                _inputHook.ResetModifiers();
+                _lastFrameTick = Stopwatch.GetTimestamp();
+                _lastRenderedTick = 0;
+                ReinforceTopmost();
+            }));
+        }
+
+        private void ReinforceTopmost()
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && Visibility == Visibility.Visible)
+            {
+                NativeMethods.SetWindowPos(
+                    hwnd,
+                    NativeMethods.HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            }
         }
 
         private void OnCompositionRendering(object sender, EventArgs e)
         {
             long nowTick = Stopwatch.GetTimestamp();
-            double dt = (double)(nowTick - _lastFrameTick) / Stopwatch.Frequency;
-            _lastFrameTick = nowTick;
-
-            UpdatePrivacyFeedback(KeyboardProtected());
-            UpdateCursorHoverAndAltUnlock();
+            bool hasEvents = false;
 
             double normX, normY;
             long moveTick;
             if (_inputHook.ConsumeMousePosition(out normX, out normY, out moveTick))
             {
-                if (!_isCursorOnCatInteractive)
+                hasEvents = true;
+                if (_dockSide == EdgeDockSide.None && !_isCursorOnCatInteractive)
                 {
                     _renderer.OnMouseMove(normX, normY);
                 }
@@ -312,10 +554,36 @@ namespace CatKeyboard.UI
             InputEvent ev;
             while (_inputHook.TryDequeue(out ev))
             {
+                hasEvents = true;
                 // A delayed frame can contain inputs separated by a full idle session.
                 AdvanceStatsTo(Math.Min(ev.TimestampTicks, nowTick));
                 HandleInputEvent(ev);
             }
+
+            double elapsedSinceRender = (_lastRenderedTick == 0)
+                ? 1.0
+                : (double)(nowTick - _lastRenderedTick) / Stopwatch.Frequency;
+
+            if (!hasEvents && !_isDockAnimating)
+            {
+                double minInterval = _renderer.CanThrottleFrameRate ? 0.060 : 0.014;
+                if (elapsedSinceRender < minInterval)
+                {
+                    return;
+                }
+            }
+
+            double dt = (double)(nowTick - _lastFrameTick) / Stopwatch.Frequency;
+            _lastFrameTick = nowTick;
+            _lastRenderedTick = nowTick;
+
+            if (_isDockAnimating)
+            {
+                StepDockAnimation(dt);
+            }
+
+            UpdatePrivacyFeedback(KeyboardProtected());
+            UpdateCursorHoverAndAltUnlock();
 
             AdvanceStatsTo(nowTick);
             _renderer.TodayKeystrokes = _statsTracker.Today.KeyPresses;
@@ -340,7 +608,33 @@ namespace CatKeyboard.UI
             if (!NativeMethods.GetCursorPos(out pt))
             {
                 _isCursorOnCatInteractive = false;
+                if (_dockSide != EdgeDockSide.None) _renderer.UpdatePeekHover(new Point(0, 0), false);
                 SetAltTempUnlock(false);
+                return;
+            }
+
+            if (_dockSide != EdgeDockSide.None)
+            {
+                _isCursorOnCatInteractive = false;
+                SetAltTempUnlock(false);
+                try
+                {
+                    if (Visibility == Visibility.Visible && PresentationSource.FromVisual(_renderer) != null)
+                    {
+                        Point localPt = _renderer.PointFromScreen(new Point(pt.x, pt.y));
+                        bool insidePeek = localPt.X >= -2.0 && localPt.X <= CatCanvasRenderer.PeekLogicalWidth + 2.0 &&
+                                          localPt.Y >= -2.0 && localPt.Y <= CatCanvasRenderer.PeekLogicalHeight + 2.0;
+                        _renderer.UpdatePeekHover(localPt, insidePeek);
+                    }
+                    else
+                    {
+                        _renderer.UpdatePeekHover(new Point(0, 0), false);
+                    }
+                }
+                catch
+                {
+                    _renderer.UpdatePeekHover(new Point(0, 0), false);
+                }
                 return;
             }
 
@@ -401,6 +695,30 @@ namespace CatKeyboard.UI
 
         private void HandleInputEvent(InputEvent ev)
         {
+            if (_dockSide != EdgeDockSide.None)
+            {
+                if (ev.Kind == InputEventKind.KeyDown)
+                {
+                    if (ev.ProtectedKey || KeyboardProtected())
+                    {
+                        _statsTracker.RecordKeyPress();
+                    }
+                    else if (_pressedKeys.Add(ev.PhysicalKey))
+                    {
+                        _statsTracker.RecordKeyPress();
+                    }
+                }
+                else if (ev.Kind == InputEventKind.KeyUp)
+                {
+                    _pressedKeys.Remove(ev.PhysicalKey);
+                }
+                else if (ev.Kind == InputEventKind.MouseDown)
+                {
+                    _statsTracker.RecordMouseClick();
+                }
+                return;
+            }
+
             if (ev.Kind == InputEventKind.KeyDown || ev.Kind == InputEventKind.KeyUp)
             {
                 bool protect = ev.ProtectedKey || KeyboardProtected();
@@ -412,7 +730,7 @@ namespace CatKeyboard.UI
                         _statsTracker.RecordKeyPress();
                         _renderer.TapWithoutKeyPosition();
                         if (_settings.ShowBubbles && !_privacyGuard.IsManualPrivacy &&
-                            _settings.PrivacyAutoPassword && _privacyGuard.IsPasswordFocused &&
+                            _settings.PrivacyAutoPassword && _privacyGuard.IsConfirmedPasswordField &&
                             _settings.PrivacyMaskStyle == PrivacyMaskStyle.MaskDots)
                         {
                             _renderer.ShowBubble("•••", BubbleKind.MaskedInput, true);
@@ -435,7 +753,7 @@ namespace CatKeyboard.UI
                     _renderer.OnKeyDown(ev.VkCode);
 
                     bool auditioning = _settingsWindow != null && _settingsWindow.IsAuditioning;
-                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && (_settings.SoundTyping || auditioning) &&
+                    if (!IsSoundSuppressed && _settings.SoundEnabled && (_settings.SoundTyping || auditioning) &&
                         (!isAutoRepeat || ev.VkCode == 0x08 || ev.VkCode == 0x2E || ev.VkCode == 0x20))
                     {
                         _soundEngine.PlayKey(physicalKey);
@@ -480,7 +798,7 @@ namespace CatKeyboard.UI
                     }
                     _statsTracker.RecordMouseClick();
                     _renderer.OnMouseButtonDown(ev.MouseButton);
-                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
+                    if (!IsSoundSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
                     {
                         _soundEngine.Play(ev.MouseButton == MouseButtonKind.Right
                             ? CatSoundEffect.MouseClickRight
@@ -497,8 +815,7 @@ namespace CatKeyboard.UI
                 case InputEventKind.MouseWheel:
                 {
                     _renderer.OnMouseWheel(ev.WheelDelta);
-                    if (_renderer.IsSleeping) break;
-                    if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
+                    if (!IsSoundSuppressed && _settings.SoundEnabled && _settings.SoundTyping)
                     {
                         _soundEngine.Play(CatSoundEffect.MouseScroll);
                     }
@@ -566,7 +883,14 @@ namespace CatKeyboard.UI
 
             if (desired != _renderer.CurrentVariant)
             {
-                _renderer.StartShiftHandover(desired, false);
+                if (_dockSide != EdgeDockSide.None)
+                {
+                    _renderer.SetInitialVariant(desired);
+                }
+                else
+                {
+                    _renderer.StartShiftHandover(desired, false);
+                }
                 UpdateTrayIconForVariant(desired);
                 if (_settingsWindow != null) _settingsWindow.SyncActiveCat(desired);
             }
@@ -594,6 +918,17 @@ namespace CatKeyboard.UI
             if (Visibility != desiredVis)
             {
                 Visibility = desiredVis;
+                if (shouldHide)
+                {
+                    SetRenderingLoopActive(false);
+                    StartHiddenInputTimer();
+                }
+                else
+                {
+                    StopHiddenInputTimer();
+                    SetRenderingLoopActive(true);
+                    ReinforceTopmost();
+                }
             }
 
             if (_isFullscreenSuppressed != suppressed)
@@ -601,14 +936,14 @@ namespace CatKeyboard.UI
                 _isFullscreenSuppressed = suppressed;
                 if (_soundEngine != null)
                 {
-                    _soundEngine.Enabled = _settings.SoundEnabled && !suppressed;
+                    _soundEngine.Enabled = _settings.SoundEnabled && !IsSoundSuppressed;
                 }
             }
         }
 
         private void OnRestReminderTriggered(int minutes)
         {
-            if (_isFullscreenSuppressed) return;
+            if (_isFullscreenSuppressed || _dockSide != EdgeDockSide.None) return;
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 _renderer.TriggerRestReminder(minutes);
@@ -617,6 +952,22 @@ namespace CatKeyboard.UI
 
         private void OnWindowMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
+            if (_dockSide != EdgeDockSide.None)
+            {
+                Point cursorDip;
+                if (!TryGetCursorPosDips(out cursorDip))
+                {
+                    cursorDip = new Point(Left, Top);
+                }
+                _isDraggingDocked = true;
+                _dockDragMoved = false;
+                _dockDragStartScreenDip = cursorDip;
+                _dockDragStartTop = Top;
+                CaptureMouse();
+                e.Handled = true;
+                return;
+            }
+
             if (_settings.IsLockedClickThrough && !_isAltTempUnlocked) return;
 
             Point clickPt = e.GetPosition(_renderer);
@@ -648,12 +999,25 @@ namespace CatKeyboard.UI
             bool didDrag = (Math.Abs(Left - startLeft) > 2.0 || Math.Abs(Top - startTop) > 2.0);
             if (didDrag)
             {
-                if (_settings.SnapToEdges)
+                EdgeDockSide dockTrigger = EdgeDockSide.None;
+                if (_settings.AutoDockToEdges)
                 {
-                    SnapPositionToMonitorEdges();
+                    dockTrigger = CheckEdgeDockTriggerAfterDrag();
                 }
-                ClampPositionToScreen();
-                SaveWindowPosition();
+
+                if (dockTrigger != EdgeDockSide.None)
+                {
+                    StartDockToEdge(dockTrigger);
+                }
+                else
+                {
+                    if (_settings.SnapToEdges)
+                    {
+                        SnapPositionToMonitorEdges();
+                    }
+                    ClampPositionToScreen();
+                    SaveWindowPosition();
+                }
             }
             else
             {
@@ -662,6 +1026,358 @@ namespace CatKeyboard.UI
                     _statsTracker.AcknowledgeRestReminder();
                 }
                 _renderer.OnCatClick(clickPt);
+            }
+        }
+
+        private void OnWindowMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_isDraggingDocked || _dockSide == EdgeDockSide.None) return;
+
+            Point cursorDip;
+            if (!TryGetCursorPosDips(out cursorDip)) return;
+
+            double dx = cursorDip.X - _dockDragStartScreenDip.X;
+            double dy = cursorDip.Y - _dockDragStartScreenDip.Y;
+            if (Math.Abs(dx) > 4.0 || Math.Abs(dy) > 4.0)
+            {
+                _dockDragMoved = true;
+            }
+
+            Point waTopLeft, waBotRight;
+            System.Drawing.Rectangle screenBounds;
+            GetScreenWorkAreaForPoint(Left + Width * 0.5, Top + Height * 0.5, out waTopLeft, out waBotRight, out screenBounds);
+
+            double newTop = _dockDragStartTop + dy;
+            double minTop = waTopLeft.Y + 6.0;
+            double maxTop = Math.Max(minTop, waBotRight.Y - Height - 6.0);
+            if (newTop < minTop) newTop = minTop;
+            if (newTop > maxTop) newTop = maxTop;
+            Top = newTop;
+
+            double inward = (_dockSide == EdgeDockSide.Left) ? dx : -dx;
+            _renderer.PeekPullOffset = Math.Max(0.0, Math.Min(14.0, inward * 0.38));
+            if (inward >= 38.0)
+            {
+                _isDraggingDocked = false;
+                _renderer.PeekPullOffset = 0.0;
+                ReleaseMouseCapture();
+                UndockFromEdge();
+            }
+        }
+
+        private void OnWindowMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_isDraggingDocked) return;
+            _isDraggingDocked = false;
+            _renderer.PeekPullOffset = 0.0;
+            ReleaseMouseCapture();
+
+            if (!_dockDragMoved && _dockSide != EdgeDockSide.None)
+            {
+                UndockFromEdge();
+            }
+        }
+
+        private bool TryGetCursorPosDips(out Point cursorDip)
+        {
+            NativeMethods.POINT pt;
+            if (!NativeMethods.GetCursorPos(out pt))
+            {
+                cursorDip = new Point(0, 0);
+                return false;
+            }
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && source.CompositionTarget != null)
+                {
+                    cursorDip = source.CompositionTarget.TransformFromDevice.Transform(new Point(pt.x, pt.y));
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            cursorDip = new Point(pt.x, pt.y);
+            return true;
+        }
+
+        private void GetScreenWorkAreaForPoint(
+            double centerDipX,
+            double centerDipY,
+            out Point waTopLeftDip,
+            out Point waBotRightDip,
+            out System.Drawing.Rectangle screenBoundsDev)
+        {
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && source.CompositionTarget != null)
+                {
+                    Matrix toDevice = source.CompositionTarget.TransformToDevice;
+                    Matrix fromDevice = source.CompositionTarget.TransformFromDevice;
+                    Point centerDev = toDevice.Transform(new Point(centerDipX, centerDipY));
+                    WinForms.Screen screen = WinForms.Screen.FromPoint(new System.Drawing.Point((int)centerDev.X, (int)centerDev.Y));
+                    screenBoundsDev = screen.Bounds;
+                    System.Drawing.Rectangle wa = screen.WorkingArea;
+                    waTopLeftDip = fromDevice.Transform(new Point(wa.Left, wa.Top));
+                    waBotRightDip = fromDevice.Transform(new Point(wa.Right, wa.Bottom));
+                    return;
+                }
+            }
+            catch
+            {
+            }
+
+            Rect work = SystemParameters.WorkArea;
+            waTopLeftDip = new Point(work.Left, work.Top);
+            waBotRightDip = new Point(work.Right, work.Bottom);
+            screenBoundsDev = new System.Drawing.Rectangle((int)work.Left, (int)work.Top, (int)work.Width, (int)work.Height);
+        }
+
+        private EdgeDockSide CheckEdgeDockTriggerAfterDrag()
+        {
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source == null || source.CompositionTarget == null) return EdgeDockSide.None;
+
+                NativeMethods.POINT cursorPt;
+                if (!NativeMethods.GetCursorPos(out cursorPt)) return EdgeDockSide.None;
+
+                Matrix toDevice = source.CompositionTarget.TransformToDevice;
+                Point centerDev = toDevice.Transform(new Point(Left + Width * 0.5, Top + Height * 0.5));
+
+                Point waTopLeft, waBotRight;
+                System.Drawing.Rectangle screenBounds;
+                GetScreenWorkAreaForPoint(Left + Width * 0.5, Top + Height * 0.5, out waTopLeft, out waBotRight, out screenBounds);
+
+                WinForms.Screen[] screens = WinForms.Screen.AllScreens;
+                System.Drawing.Rectangle[] allBounds = new System.Drawing.Rectangle[screens.Length];
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    allBounds[i] = screens[i].Bounds;
+                }
+
+                return EdgeDockHelper.DetectEdgeDockTrigger(
+                    Left, Width, waTopLeft.X, waBotRight.X,
+                    cursorPt.x, screenBounds, allBounds, centerDev.Y);
+            }
+            catch
+            {
+                return EdgeDockSide.None;
+            }
+        }
+
+        private void DockNearestEdgeFromMenu()
+        {
+            if (_dockSide != EdgeDockSide.None || _isDockAnimating) return;
+            Point waTopLeft, waBotRight;
+            System.Drawing.Rectangle screenBounds;
+            GetScreenWorkAreaForPoint(Left + Width * 0.5, Top + Height * 0.5, out waTopLeft, out waBotRight, out screenBounds);
+
+            WinForms.Screen[] screens = WinForms.Screen.AllScreens;
+            System.Drawing.Rectangle[] allBounds = new System.Drawing.Rectangle[screens.Length];
+            for (int i = 0; i < screens.Length; i++) allBounds[i] = screens[i].Bounds;
+
+            double centerDevY = Top + Height * 0.5;
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && source.CompositionTarget != null)
+                {
+                    centerDevY = source.CompositionTarget.TransformToDevice.Transform(new Point(Left + Width * 0.5, Top + Height * 0.5)).Y;
+                }
+            }
+            catch { }
+
+            double midX = (waTopLeft.X + waBotRight.X) * 0.5;
+            EdgeDockSide preferred = (Left + Width * 0.5 < midX) ? EdgeDockSide.Left : EdgeDockSide.Right;
+            if (EdgeDockHelper.HasAdjacentScreen(screenBounds, allBounds, preferred, centerDevY))
+            {
+                EdgeDockSide other = (preferred == EdgeDockSide.Left) ? EdgeDockSide.Right : EdgeDockSide.Left;
+                if (!EdgeDockHelper.HasAdjacentScreen(screenBounds, allBounds, other, centerDevY))
+                {
+                    preferred = other;
+                }
+            }
+            StartDockToEdge(preferred);
+        }
+
+        private void StartDockToEdge(EdgeDockSide side)
+        {
+            if (side == EdgeDockSide.None || _dockSide == side) return;
+            _renderer.ClearInputBubbles();
+
+            Point waTopLeft, waBotRight;
+            System.Drawing.Rectangle screenBounds;
+            GetScreenWorkAreaForPoint(Left + Width * 0.5, Top + Height * 0.5, out waTopLeft, out waBotRight, out screenBounds);
+
+            _pendingDockSide = side;
+            _pendingDockCenterY = Top + Height * 0.5;
+            _animStartLeft = Left;
+            _animTargetLeft = (side == EdgeDockSide.Left)
+                ? (waTopLeft.X - Width * 0.42)
+                : (waBotRight.X - Width * 0.58);
+            _animTimer = 0.0;
+            _animDuration = 0.17;
+            _animIsDockingIn = true;
+            _isDockAnimating = true;
+        }
+
+        private void EnterDockedState(EdgeDockSide side, double centerY)
+        {
+            _dockSide = side;
+            _isDockAnimating = false;
+            _renderer.ClearInputBubbles();
+            _renderer.DockSide = side;
+
+            double peekScale = Math.Max(0.75, Math.Min(1.35, _settings.Scale));
+            Width = CatCanvasRenderer.PeekLogicalWidth * peekScale;
+            Height = CatCanvasRenderer.PeekLogicalHeight * peekScale;
+
+            Point waTopLeft, waBotRight;
+            System.Drawing.Rectangle screenBounds;
+            GetScreenWorkAreaForPoint(Left + Width * 0.5, centerY, out waTopLeft, out waBotRight, out screenBounds);
+
+            Left = (side == EdgeDockSide.Left) ? waTopLeft.X : (waBotRight.X - Width);
+            double minTop = waTopLeft.Y + 6.0;
+            double maxTop = Math.Max(minTop, waBotRight.Y - Height - 6.0);
+            double targetTop = centerY - Height * 0.5;
+            if (targetTop < minTop) targetTop = minTop;
+            if (targetTop > maxTop) targetTop = maxTop;
+            Top = targetTop;
+
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                ApplyExtendedWindowStyles(hwnd);
+            }
+            if (_soundEngine != null)
+            {
+                _soundEngine.Enabled = _settings.SoundEnabled && !IsSoundSuppressed;
+            }
+            ReinforceTopmost();
+            RefreshTrayMenu(false);
+        }
+
+        private void UndockFromEdge()
+        {
+            if (_dockSide == EdgeDockSide.None) return;
+            EdgeDockSide fromSide = _dockSide;
+            double centerY = Top + Height * 0.5;
+
+            _dockSide = EdgeDockSide.None;
+            _renderer.DockSide = EdgeDockSide.None;
+            Width = CatCanvasRenderer.LogicalWidth * _settings.Scale;
+            Height = CatCanvasRenderer.LogicalHeight * _settings.Scale;
+
+            Point waTopLeft, waBotRight;
+            System.Drawing.Rectangle screenBounds;
+            GetScreenWorkAreaForPoint(Left + Width * 0.5, centerY, out waTopLeft, out waBotRight, out screenBounds);
+
+            double targetLeft = EdgeDockHelper.ComputePopOutLeft(fromSide, waTopLeft.X, waBotRight.X, Width);
+            double maxTop = Math.Max(waTopLeft.Y, waBotRight.Y - Height);
+            double targetTop = centerY - Height * 0.5;
+            if (targetTop < waTopLeft.Y) targetTop = waTopLeft.Y;
+            if (targetTop > maxTop) targetTop = maxTop;
+
+            double startLeft = (fromSide == EdgeDockSide.Left)
+                ? (waTopLeft.X - Width * 0.25)
+                : (waBotRight.X - Width * 0.75);
+
+            Left = startLeft;
+            Top = targetTop;
+
+            _animStartLeft = startLeft;
+            _animTargetLeft = targetLeft;
+            _animTimer = 0.0;
+            _animDuration = 0.28;
+            _animIsDockingIn = false;
+            _isDockAnimating = true;
+
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                ApplyExtendedWindowStyles(hwnd);
+            }
+            if (_soundEngine != null)
+            {
+                _soundEngine.Enabled = _settings.SoundEnabled && !IsSoundSuppressed;
+            }
+
+            _renderer.TriggerPopOutBounce();
+            if (_settings.SoundEnabled && _settings.SoundInteract && !_isFullscreenSuppressed)
+            {
+                _soundEngine.PlayMeow(_renderer.CurrentVariant);
+            }
+            ReinforceTopmost();
+            RefreshTrayMenu(false);
+        }
+
+        private void StepDockAnimation(double dt)
+        {
+            _animTimer += dt;
+            double t = _animDuration > 0.0 ? Math.Min(1.0, _animTimer / _animDuration) : 1.0;
+
+            if (_animIsDockingIn)
+            {
+                double e = t * (2.0 - t);
+                Left = _animStartLeft + (_animTargetLeft - _animStartLeft) * e;
+                if (t >= 1.0)
+                {
+                    _isDockAnimating = false;
+                    EnterDockedState(_pendingDockSide, _pendingDockCenterY);
+                }
+            }
+            else
+            {
+                const double c1 = 1.70158;
+                const double c3 = c1 + 1.0;
+                double u = t - 1.0;
+                double e = 1.0 + c3 * u * u * u + c1 * u * u;
+                Left = _animStartLeft + (_animTargetLeft - _animStartLeft) * e;
+                if (t >= 1.0)
+                {
+                    _isDockAnimating = false;
+                    Left = _animTargetLeft;
+                    ClampPositionToScreen();
+                    SaveWindowPosition();
+                }
+            }
+        }
+
+        private void RealignDockedWindowOrPopOut()
+        {
+            if (_dockSide == EdgeDockSide.None) return;
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source == null || source.CompositionTarget == null) return;
+
+                Matrix toDevice = source.CompositionTarget.TransformToDevice;
+                Point centerDev = toDevice.Transform(new Point(Left + Width * 0.5, Top + Height * 0.5));
+                WinForms.Screen[] screens = WinForms.Screen.AllScreens;
+                bool stillOnScreen = false;
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    if (screens[i].Bounds.Contains((int)centerDev.X, (int)centerDev.Y))
+                    {
+                        stillOnScreen = true;
+                        break;
+                    }
+                }
+                if (!stillOnScreen)
+                {
+                    UndockFromEdge();
+                    ClampPositionToScreen();
+                    return;
+                }
+                EnterDockedState(_dockSide, Top + Height * 0.5);
+            }
+            catch
+            {
+                UndockFromEdge();
             }
         }
 
@@ -699,7 +1415,7 @@ namespace CatKeyboard.UI
 
         private void OnWindowMouseRightButtonUp(object sender, MouseButtonEventArgs e)
         {
-            if (_settings.IsLockedClickThrough && !_isAltTempUnlocked) return;
+            if (_dockSide == EdgeDockSide.None && _settings.IsLockedClickThrough && !_isAltTempUnlocked) return;
             ContextMenu menu = BuildWpfContextMenu();
             menu.PlacementTarget = this;
             menu.IsOpen = true;
@@ -715,8 +1431,21 @@ namespace CatKeyboard.UI
             _renderer.IsSoundEnabled = _settings.SoundEnabled;
             _renderer.IsLockedClickThrough = _settings.IsLockedClickThrough;
 
-            Width = CatCanvasRenderer.LogicalWidth * _settings.Scale;
-            Height = CatCanvasRenderer.LogicalHeight * _settings.Scale;
+            if (_dockSide != EdgeDockSide.None)
+            {
+                double peekScale = Math.Max(0.75, Math.Min(1.35, _settings.Scale));
+                Width = CatCanvasRenderer.PeekLogicalWidth * peekScale;
+                Height = CatCanvasRenderer.PeekLogicalHeight * peekScale;
+                Point waTopLeft, waBotRight;
+                System.Drawing.Rectangle screenBounds;
+                GetScreenWorkAreaForPoint(Left + Width * 0.5, Top + Height * 0.5, out waTopLeft, out waBotRight, out screenBounds);
+                Left = (_dockSide == EdgeDockSide.Left) ? waTopLeft.X : (waBotRight.X - Width);
+            }
+            else
+            {
+                Width = CatCanvasRenderer.LogicalWidth * _settings.Scale;
+                Height = CatCanvasRenderer.LogicalHeight * _settings.Scale;
+            }
             Opacity = _settings.Opacity;
 
             if (!_settings.IsLockedClickThrough || !_settings.AltDragWhenLocked)
@@ -729,13 +1458,14 @@ namespace CatKeyboard.UI
             if (hwnd != IntPtr.Zero)
             {
                 ApplyExtendedWindowStyles(hwnd);
+                ReRegisterAllHotkeys();
             }
 
             if (_soundEngine != null)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
                 _soundEngine.SoundProfile = _settings.SoundProfile;
-                _soundEngine.Enabled = _settings.SoundEnabled && !_isFullscreenSuppressed;
+                _soundEngine.Enabled = _settings.SoundEnabled && !IsSoundSuppressed;
             }
 
             DateTime now = DateTime.Now;
@@ -746,12 +1476,20 @@ namespace CatKeyboard.UI
 
             if (desired != _renderer.CurrentVariant)
             {
-                _renderer.StartShiftHandover(desired, false);
+                if (_dockSide != EdgeDockSide.None)
+                {
+                    _renderer.SetInitialVariant(desired);
+                }
+                else
+                {
+                    _renderer.StartShiftHandover(desired, false);
+                }
                 UpdateTrayIconForVariant(desired);
             }
             if (_settingsWindow != null)
             {
                 _settingsWindow.SyncActiveCat(desired);
+                _settingsWindow.RefreshHotkeyStates();
             }
             UpdateFullscreenSuppression();
             _renderer.InvalidateVisual();
@@ -762,7 +1500,7 @@ namespace CatKeyboard.UI
             int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
             exStyle |= NativeMethods.WS_EX_TOOLWINDOW;
 
-            bool clickThrough = _settings.IsLockedClickThrough && !_isAltTempUnlocked;
+            bool clickThrough = _settings.IsLockedClickThrough && !_isAltTempUnlocked && _dockSide == EdgeDockSide.None;
             if (clickThrough)
             {
                 exStyle |= NativeMethods.WS_EX_TRANSPARENT;
@@ -791,11 +1529,24 @@ namespace CatKeyboard.UI
 
         private void ResetPositionToBottomRight()
         {
+            _isDockAnimating = false;
+            _isDraggingDocked = false;
+            if (_dockSide != EdgeDockSide.None)
+            {
+                _dockSide = EdgeDockSide.None;
+                _renderer.DockSide = EdgeDockSide.None;
+                Width = CatCanvasRenderer.LogicalWidth * _settings.Scale;
+                Height = CatCanvasRenderer.LogicalHeight * _settings.Scale;
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero) ApplyExtendedWindowStyles(hwnd);
+                if (_soundEngine != null) _soundEngine.Enabled = _settings.SoundEnabled && !IsSoundSuppressed;
+            }
             Rect work = SystemParameters.WorkArea;
             Left = work.Right - Width - 24.0;
             Top = work.Bottom - Height - 12.0;
             SaveWindowPosition();
             _settings.Save();
+            RefreshTrayMenu(false);
         }
 
         private void SnapPositionToMonitorEdges()
@@ -827,6 +1578,53 @@ namespace CatKeyboard.UI
 
         private void ClampPositionToScreen()
         {
+            try
+            {
+                HwndSource source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && source.CompositionTarget != null)
+                {
+                    Matrix toDevice = source.CompositionTarget.TransformToDevice;
+                    Matrix fromDevice = source.CompositionTarget.TransformFromDevice;
+                    Point centerDev = toDevice.Transform(new Point(Left + Width * 0.5, Top + Height * 0.5));
+                    WinForms.Screen[] screens = WinForms.Screen.AllScreens;
+                    bool centerOnScreen = false;
+                    for (int i = 0; i < screens.Length; i++)
+                    {
+                        System.Drawing.Rectangle b = screens[i].Bounds;
+                        if (centerDev.X >= b.Left && centerDev.X <= b.Right &&
+                            centerDev.Y >= b.Top && centerDev.Y <= b.Bottom)
+                        {
+                            centerOnScreen = true;
+                            break;
+                        }
+                    }
+
+                    WinForms.Screen targetScreen = centerOnScreen
+                        ? WinForms.Screen.FromPoint(new System.Drawing.Point((int)centerDev.X, (int)centerDev.Y))
+                        : WinForms.Screen.PrimaryScreen;
+                    System.Drawing.Rectangle wa = targetScreen.WorkingArea;
+                    Point waTopLeft = fromDevice.Transform(new Point(wa.Left, wa.Top));
+                    Point waBotRight = fromDevice.Transform(new Point(wa.Right, wa.Bottom));
+
+                    double minLeft = centerOnScreen ? (waTopLeft.X - Width * 0.5) : waTopLeft.X;
+                    double maxLeft = centerOnScreen ? (waBotRight.X - Width * 0.5) : (waBotRight.X - Width);
+                    double minTop = centerOnScreen ? (waTopLeft.Y - Height * 0.3) : waTopLeft.Y;
+                    double maxTop = centerOnScreen ? (waBotRight.Y - Height * 0.5) : (waBotRight.Y - Height);
+
+                    if (maxLeft < minLeft) maxLeft = minLeft;
+                    if (maxTop < minTop) maxTop = minTop;
+
+                    if (Left < minLeft) Left = minLeft;
+                    if (Left > maxLeft) Left = maxLeft;
+                    if (Top < minTop) Top = minTop;
+                    if (Top > maxTop) Top = maxTop;
+                    return;
+                }
+            }
+            catch
+            {
+            }
+
             double vLeft = SystemParameters.VirtualScreenLeft;
             double vTop = SystemParameters.VirtualScreenTop;
             double vRight = vLeft + SystemParameters.VirtualScreenWidth;
@@ -840,6 +1638,10 @@ namespace CatKeyboard.UI
 
         private void SaveWindowPosition()
         {
+            if (_dockSide != EdgeDockSide.None || _isDockAnimating)
+            {
+                return;
+            }
             if (_settings.WindowLeft.HasValue && _settings.WindowTop.HasValue &&
                 Math.Abs(_settings.WindowLeft.Value - Left) <= 0.1 &&
                 Math.Abs(_settings.WindowTop.Value - Top) <= 0.1)
@@ -928,8 +1730,8 @@ namespace CatKeyboard.UI
                 ResetPositionToBottomRight,
                 PreviewSoundSample,
                 PreviewSoundProfileSample,
-                _privacyHotkeyAvailable,
-                _lockHotkeyAvailable,
+                GetHotkeyState,
+                SetHotkeysPausedForRecording,
                 ExitApplication,
                 _latestUpdate,
                 initialTabIndex);
@@ -945,7 +1747,7 @@ namespace CatKeyboard.UI
 
         private void OnRendererSoundRequested(CatSoundEffect effect)
         {
-            if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
+            if (!IsSoundSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
             {
                 _soundEngine.Play(effect);
             }
@@ -953,7 +1755,7 @@ namespace CatKeyboard.UI
 
         private void OnRendererMeowRequested(CatVariant variant)
         {
-            if (!_isFullscreenSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
+            if (!IsSoundSuppressed && _settings.SoundEnabled && _settings.SoundInteract)
             {
                 _soundEngine.PlayMeow(variant);
             }
@@ -967,7 +1769,7 @@ namespace CatKeyboard.UI
 
         private void PreviewSoundSample()
         {
-            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
+            if (_settings.SoundEnabled && !IsSoundSuppressed)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
                 _soundEngine.Enabled = true;
@@ -977,7 +1779,7 @@ namespace CatKeyboard.UI
 
         private void PreviewSoundProfileSample(SoundProfileKind profile)
         {
-            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
+            if (_settings.SoundEnabled && !IsSoundSuppressed)
             {
                 _soundEngine.Volume = _settings.SoundVolume;
                 _soundEngine.Enabled = true;
@@ -990,7 +1792,7 @@ namespace CatKeyboard.UI
             _settings.SoundEnabled = !_settings.SoundEnabled;
             _settings.Save();
             ApplyWindowAppearance();
-            if (_settings.SoundEnabled && !_isFullscreenSuppressed)
+            if (_settings.SoundEnabled && !IsSoundSuppressed)
             {
                 _soundEngine.PlayMeow(_renderer.CurrentVariant);
             }
@@ -1080,7 +1882,7 @@ namespace CatKeyboard.UI
                 }));
             };
 
-            WinForms.ToolStripMenuItem soundItem = new WinForms.ToolStripMenuItem("开启音效");
+            WinForms.ToolStripMenuItem soundItem = new WinForms.ToolStripMenuItem(SoundMenuLabel);
             soundItem.Checked = _settings.SoundEnabled;
             soundItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ToggleSoundEnabled)); };
 
@@ -1091,6 +1893,17 @@ namespace CatKeyboard.UI
             WinForms.ToolStripMenuItem lockItem = new WinForms.ToolStripMenuItem(LockMenuLabel);
             lockItem.Checked = _settings.IsLockedClickThrough;
             lockItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ToggleLockClickThrough)); };
+
+            WinForms.ToolStripMenuItem dockItem = new WinForms.ToolStripMenuItem(
+                _dockSide != EdgeDockSide.None ? "从边缘弹出猫猫" : "收起到屏幕边缘");
+            dockItem.Click += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_dockSide != EdgeDockSide.None) UndockFromEdge();
+                    else DockNearestEdgeFromMenu();
+                }));
+            };
 
             WinForms.ToolStripMenuItem settingsItem = new WinForms.ToolStripMenuItem("设置...");
             settingsItem.Click += delegate { Dispatcher.BeginInvoke(new Action(OpenSettingsWindow)); };
@@ -1115,6 +1928,7 @@ namespace CatKeyboard.UI
             menu.Items.Add(soundItem);
             menu.Items.Add(privacyItem);
             menu.Items.Add(lockItem);
+            menu.Items.Add(dockItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(settingsItem);
             menu.Items.Add(updateItem);
@@ -1152,9 +1966,17 @@ namespace CatKeyboard.UI
                 if (!_settings.ShowBubbles) _renderer.ClearInputBubbles();
                 RefreshTrayMenu();
             }));
-            menu.Items.Add(MakeWpfItem("开启音效", _settings.SoundEnabled, ToggleSoundEnabled));
+            menu.Items.Add(MakeWpfItem(SoundMenuLabel, _settings.SoundEnabled, ToggleSoundEnabled));
             menu.Items.Add(MakeWpfItem(PrivacyMenuLabel, _privacyGuard.IsManualPrivacy, ToggleManualPrivacy));
             menu.Items.Add(MakeWpfItem(LockMenuLabel, _settings.IsLockedClickThrough, ToggleLockClickThrough));
+            menu.Items.Add(MakeWpfItem(
+                _dockSide != EdgeDockSide.None ? "从边缘弹出猫猫" : "收起到屏幕边缘",
+                false,
+                delegate
+                {
+                    if (_dockSide != EdgeDockSide.None) UndockFromEdge();
+                    else DockNearestEdgeFromMenu();
+                }));
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeWpfItem("设置...", false, OpenSettingsWindow));
             string wpfUpdLabel = (_latestUpdate != null && _latestUpdate.HasUpdate)

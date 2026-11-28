@@ -1,15 +1,27 @@
 import AppKit
+import Carbon.HIToolbox
 
 private final class SettingsPanel: NSWindow {
     var onLocalKeyDown: ((NSEvent) -> Void)?
+    var onInterceptKeyDown: ((NSEvent) -> Bool)?
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown { onLocalKeyDown?(event) }
+        if event.type == .keyDown {
+            if onInterceptKeyDown?(event) == true { return }
+            onLocalKeyDown?(event)
+        }
         super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onInterceptKeyDown?(event) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var getSettings: () -> AppSettings
     private var updateSettings: ((inout AppSettings) -> Void) -> Void
     private let statsTracker: TypingStatsTracker
@@ -22,6 +34,7 @@ final class SettingsWindowController: NSWindowController {
     var onLocalAuditionKey: ((Int) -> Void)?
     var onRequestAppExit: (() -> Void)?
     var onRequestAccessibility: (() -> Void)?
+    var onHotkeyRecordingChanged: ((Bool) -> Void)?
 
     private var navButtons: [NSButton] = []
     private var pageViews: [NSView] = []
@@ -86,9 +99,13 @@ final class SettingsWindowController: NSWindowController {
 
     // Tab 5
     private var snapEdgesSwitch: NSSwitch!
+    private var autoDockSwitch: NSSwitch!
     private var lockSwitch: NSSwitch!
     private var altDragSwitch: NSSwitch!
     private var autoStartSwitch: NSSwitch!
+    private var hotkeyButtons: [NSButton] = []
+    private var recordingSlot: Int?
+    private let hotkeyModel = FullKeyboardModel()
     private var autoUpdateSwitch: NSSwitch!
     private var updateStatusLabel: NSTextField!
     private var updateNotesLabel: NSTextField!
@@ -121,7 +138,11 @@ final class SettingsWindowController: NSWindowController {
         win.isReleasedWhenClosed = false
         win.level = .floating
         super.init(window: win)
+        win.delegate = self
 
+        win.onInterceptKeyDown = { [weak self] event in
+            self?.handleHotkeyIntercept(event) ?? false
+        }
         win.onLocalKeyDown = { [weak self] event in
             guard let self = self, self.isAuditioning else { return }
             self.onLocalAuditionKey?(Int(event.keyCode))
@@ -252,6 +273,7 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func selectTab(_ index: Int, persist: Bool) {
+        stopHotkeyRecording()
         let idx = max(0, min(5, index))
         currentTabIndex = idx
         let headers = ["猫咪排班", "外观与装扮", "气泡与场景", "音效与轴体", "统计与陪伴", "窗口与系统"]
@@ -360,7 +382,7 @@ final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(makeRow("同屏全屏应用时", control: fullscreenSeg))
 
         manualPrivacySwitch = makeSwitch(action: #selector(onBubblesChanged))
-        stack.addArrangedSubview(makeRow("手动隐私模式 (⌃⌥P)", control: manualPrivacySwitch))
+        stack.addArrangedSubview(makeRow("手动隐私模式", control: manualPrivacySwitch))
 
         privacyStyleSeg = NSSegmentedControl(labels: ["脱敏 •••", "隐藏气泡"], trackingMode: .selectOne, target: self, action: #selector(onBubblesChanged))
         stack.addArrangedSubview(makeRow("隐私保护方式", control: privacyStyleSeg))
@@ -442,14 +464,38 @@ final class SettingsWindowController: NSWindowController {
         snapEdgesSwitch = makeSwitch(action: #selector(onSystemChanged))
         stack.addArrangedSubview(makeRow("拖拽贴边自动吸附", control: snapEdgesSwitch))
 
+        autoDockSwitch = makeSwitch(action: #selector(onSystemChanged))
+        stack.addArrangedSubview(makeRow("拖到屏幕边缘自动收进边框", control: autoDockSwitch))
+
         lockSwitch = makeSwitch(action: #selector(onSystemChanged))
-        stack.addArrangedSubview(makeRow("锁定位置与鼠标穿透 (⌃⌥L)", control: lockSwitch))
+        stack.addArrangedSubview(makeRow("锁定位置与鼠标穿透", control: lockSwitch))
 
         altDragSwitch = makeSwitch(action: #selector(onSystemChanged))
         stack.addArrangedSubview(makeRow("锁定时按住 ⌥ Option 临时拖拽", control: altDragSwitch))
 
         autoStartSwitch = makeSwitch(action: #selector(onAutoStartChanged))
         stack.addArrangedSubview(makeRow("登录 macOS 时自动启动", control: autoStartSwitch))
+
+        // Global Hotkeys section
+        stack.addArrangedSubview(makeSectionHeader("全局快捷键 · 点击按钮录制"))
+        let slotLabels = ["隐私模式", "锁定位置与穿透", "静音切换", "切换猫猫"]
+        hotkeyButtons.removeAll()
+        for (idx, title) in slotLabels.enumerated() {
+            let recBtn = NSButton(title: "未设置", target: self, action: #selector(onHotkeyButtonClick(_:)))
+            recBtn.tag = idx
+            recBtn.bezelStyle = .rounded
+            recBtn.widthAnchor.constraint(equalToConstant: 136).isActive = true
+
+            let clrBtn = NSButton(title: "清除", target: self, action: #selector(onClearHotkeyClick(_:)))
+            clrBtn.tag = idx
+            clrBtn.bezelStyle = .rounded
+
+            let pair = NSStackView(views: [recBtn, clrBtn])
+            pair.orientation = .horizontal
+            pair.spacing = 6
+            stack.addArrangedSubview(makeRow(title, control: pair))
+            hotkeyButtons.append(recBtn)
+        }
 
         // Online Update section
         stack.addArrangedSubview(makeSectionHeader("在线更新 · GitHub"))
@@ -544,10 +590,12 @@ final class SettingsWindowController: NSWindowController {
         }
 
         snapEdgesSwitch.state = s.snapToEdges ? .on : .off
+        autoDockSwitch.state = s.autoDockToEdges ? .on : .off
         lockSwitch.state = s.isLockedClickThrough ? .on : .off
         altDragSwitch.state = s.altDragWhenLocked ? .on : .off
         autoStartSwitch.state = StartupManager.isAutoStartEnabled() ? .on : .off
         autoUpdateSwitch.state = s.autoCheckUpdates ? .on : .off
+        refreshHotkeyButtons()
         refreshStats()
     }
 
@@ -710,10 +758,113 @@ final class SettingsWindowController: NSWindowController {
     @objc private func onSystemChanged() {
         updateSettings {
             $0.snapToEdges = (self.snapEdgesSwitch.state == .on)
+            $0.autoDockToEdges = (self.autoDockSwitch.state == .on)
             $0.isLockedClickThrough = (self.lockSwitch.state == .on)
             $0.altDragWhenLocked = (self.altDragSwitch.state == .on)
             $0.autoCheckUpdates = (self.autoUpdateSwitch.state == .on)
         }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stopHotkeyRecording()
+    }
+
+    private func bindingForSlot(_ slot: Int, in settings: AppSettings) -> MacHotkeyBinding {
+        switch slot {
+        case 0: return settings.privacyHotkey
+        case 1: return settings.lockHotkey
+        case 2: return settings.muteHotkey
+        default: return settings.nextCatHotkey
+        }
+    }
+
+    private func setBinding(_ binding: MacHotkeyBinding, forSlot slot: Int, in settings: inout AppSettings) {
+        switch slot {
+        case 0: settings.privacyHotkey = binding
+        case 1: settings.lockHotkey = binding
+        case 2: settings.muteHotkey = binding
+        default: settings.nextCatHotkey = binding
+        }
+    }
+
+    private func refreshHotkeyButtons() {
+        let s = getSettings()
+        for (idx, btn) in hotkeyButtons.enumerated() {
+            if recordingSlot == idx {
+                btn.title = "请按下组合键..."
+            } else {
+                btn.title = bindingForSlot(idx, in: s).formatDisplay(model: hotkeyModel)
+            }
+        }
+    }
+
+    private func stopHotkeyRecording() {
+        guard recordingSlot != nil else { return }
+        recordingSlot = nil
+        onHotkeyRecordingChanged?(false)
+        refreshHotkeyButtons()
+    }
+
+    @objc private func onHotkeyButtonClick(_ sender: NSButton) {
+        if recordingSlot == sender.tag {
+            stopHotkeyRecording()
+            return
+        }
+        recordingSlot = sender.tag
+        onHotkeyRecordingChanged?(true)
+        refreshHotkeyButtons()
+    }
+
+    @objc private func onClearHotkeyClick(_ sender: NSButton) {
+        let slot = sender.tag
+        if recordingSlot == slot {
+            recordingSlot = nil
+            onHotkeyRecordingChanged?(false)
+        }
+        updateSettings { s in
+            self.setBinding(.empty, forSlot: slot, in: &s)
+        }
+        refreshHotkeyButtons()
+    }
+
+    private func handleHotkeyIntercept(_ event: NSEvent) -> Bool {
+        guard let slot = recordingSlot else { return false }
+        let code = Int(event.keyCode)
+        if MacKeyFormatter.isModifierKeyCode(code) { return true }
+        if code == kVK_Escape {
+            stopHotkeyRecording()
+            return true
+        }
+        var cgFlags: CGEventFlags = []
+        if event.modifierFlags.contains(.control) { cgFlags.insert(.maskControl) }
+        if event.modifierFlags.contains(.option) { cgFlags.insert(.maskAlternate) }
+        if event.modifierFlags.contains(.shift) { cgFlags.insert(.maskShift) }
+        if event.modifierFlags.contains(.command) { cgFlags.insert(.maskCommand) }
+        if cgFlags.isEmpty && (code == kVK_Delete || code == kVK_ForwardDelete) {
+            recordingSlot = nil
+            onHotkeyRecordingChanged?(false)
+            updateSettings { s in
+                self.setBinding(.empty, forSlot: slot, in: &s)
+            }
+            refreshHotkeyButtons()
+            return true
+        }
+        guard MacHotkeyBinding.isValid(modifiers: cgFlags.rawValue, keyCode: code) else {
+            return true
+        }
+        let binding = MacHotkeyBinding(modifiers: cgFlags.rawValue, keyCode: code)
+        recordingSlot = nil
+        onHotkeyRecordingChanged?(false)
+        updateSettings { s in
+            for other in 0..<4 where other != slot {
+                if self.bindingForSlot(other, in: s) == binding {
+                    self.setBinding(.empty, forSlot: other, in: &s)
+                }
+            }
+            self.setBinding(binding, forSlot: slot, in: &s)
+        }
+        refreshHotkeyButtons()
+        return true
     }
 
     @objc private func onAutoStartChanged() {

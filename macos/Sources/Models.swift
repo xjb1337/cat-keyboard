@@ -1,4 +1,6 @@
 import Foundation
+import Carbon.HIToolbox
+import CoreGraphics
 
 enum CatVariant: Int, Codable, CaseIterable {
     case white = 0   // 暹罗猫
@@ -151,6 +153,119 @@ enum StatsOverlayMode: Int, Codable {
     case off = 2
 }
 
+enum EdgeDockSide: Int, Codable {
+    case none = 0
+    case left = 1
+    case right = 2
+}
+
+enum EdgeDockHelper {
+    static let overdragThreshold: CGFloat = 22.0
+    static let popOutMargin: CGFloat = 14.0
+    static let bezelCursorMargin: CGFloat = 4.0
+
+    static func hasAdjacentScreen(
+        currentBounds: CGRect,
+        allScreenBounds: [CGRect],
+        side: EdgeDockSide,
+        windowCenterY: CGFloat
+    ) -> Bool {
+        guard side != .none else { return false }
+        for other in allScreenBounds {
+            if other == currentBounds { continue }
+            let verticalMatch = windowCenterY >= other.minY - 24.0 &&
+                                windowCenterY <= other.maxY + 24.0
+            if !verticalMatch { continue }
+            if side == .left && abs(other.maxX - currentBounds.minX) <= 4.0 {
+                return true
+            }
+            if side == .right && abs(other.minX - currentBounds.maxX) <= 4.0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func detectEdgeDockTrigger(
+        winLeft: CGFloat,
+        winWidth: CGFloat,
+        visibleLeft: CGFloat,
+        visibleRight: CGFloat,
+        cursorX: CGFloat,
+        screenBounds: CGRect,
+        allScreenBounds: [CGRect],
+        windowCenterY: CGFloat
+    ) -> EdgeDockSide {
+        let leftHit = (winLeft <= visibleLeft - overdragThreshold) ||
+                      (cursorX <= screenBounds.minX + bezelCursorMargin)
+        if leftHit && !hasAdjacentScreen(currentBounds: screenBounds, allScreenBounds: allScreenBounds, side: .left, windowCenterY: windowCenterY) {
+            return .left
+        }
+
+        let rightHit = (winLeft + winWidth >= visibleRight + overdragThreshold) ||
+                       (cursorX >= screenBounds.maxX - 1.0 - bezelCursorMargin)
+        if rightHit && !hasAdjacentScreen(currentBounds: screenBounds, allScreenBounds: allScreenBounds, side: .right, windowCenterY: windowCenterY) {
+            return .right
+        }
+
+        return .none
+    }
+
+    static func computePopOutX(
+        side: EdgeDockSide,
+        visibleLeft: CGFloat,
+        visibleRight: CGFloat,
+        expandedWidth: CGFloat
+    ) -> CGFloat {
+        let maxLeft = max(visibleLeft, visibleRight - expandedWidth)
+        let targetLeft: CGFloat
+        if side == .left {
+            targetLeft = visibleLeft + popOutMargin
+        } else {
+            targetLeft = visibleRight - expandedWidth - popOutMargin
+        }
+        return min(max(targetLeft, visibleLeft), maxLeft)
+    }
+}
+
+struct MacHotkeyBinding: Codable, Equatable {
+    static let modifierMask: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
+    static let empty = MacHotkeyBinding(modifiers: 0, keyCode: -1)
+    static let defaultPrivacy = MacHotkeyBinding(modifiers: CGEventFlags([.maskControl, .maskAlternate]).rawValue, keyCode: kVK_ANSI_P)
+    static let defaultLock = MacHotkeyBinding(modifiers: CGEventFlags([.maskControl, .maskAlternate]).rawValue, keyCode: kVK_ANSI_L)
+
+    var modifiers: UInt64
+    var keyCode: Int
+
+    var isEmpty: Bool { keyCode < 0 }
+
+    static func isValid(modifiers: UInt64, keyCode: Int) -> Bool {
+        if keyCode < 0 { return true }
+        if MacKeyFormatter.isModifierKeyCode(keyCode) { return false }
+        if (modifiers & modifierMask.rawValue) != 0 { return true }
+        return MacKeyFormatter.isFunctionKeyCode(keyCode)
+    }
+
+    func matches(keyCode: Int, flags: CGEventFlags) -> Bool {
+        guard !isEmpty, self.keyCode == keyCode else { return false }
+        let normalizedPressed = flags.intersection(Self.modifierMask).rawValue
+        let normalizedTarget = modifiers & Self.modifierMask.rawValue
+        return normalizedPressed == normalizedTarget
+    }
+
+    func formatDisplay(model: FullKeyboardModel = FullKeyboardModel()) -> String {
+        if isEmpty { return "未设置" }
+        let flags = CGEventFlags(rawValue: modifiers)
+        var prefix = ""
+        if flags.contains(.maskControl) { prefix += "⌃" }
+        if flags.contains(.maskAlternate) { prefix += "⌥" }
+        if flags.contains(.maskShift) { prefix += "⇧" }
+        if flags.contains(.maskCommand) { prefix += "⌘" }
+        let label = MacKeyFormatter.keyLabel(for: keyCode, model: model)
+        return prefix.isEmpty ? label : (prefix + " " + label)
+    }
+}
+
 struct AppSettings: Codable {
     var scale: Double = 1.0
     var opacity: Double = 1.0
@@ -200,13 +315,74 @@ struct AppSettings: Codable {
     var restReminderMinutes: Int = 45
 
     var snapToEdges: Bool = true
+    var autoDockToEdges: Bool = true
     var altDragWhenLocked: Bool = true
     var autoStart: Bool = false
     var autoCheckUpdates: Bool = true
     var skippedUpdateVersion: String = ""
     var lastSettingsTab: Int = 0
 
+    var privacyHotkey: MacHotkeyBinding = .defaultPrivacy
+    var lockHotkey: MacHotkeyBinding = .defaultLock
+    var muteHotkey: MacHotkeyBinding = .empty
+    var nextCatHotkey: MacHotkeyBinding = .empty
+
     init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? d.scale
+        opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? d.opacity
+        windowX = try c.decodeIfPresent(Double.self, forKey: .windowX)
+        windowY = try c.decodeIfPresent(Double.self, forKey: .windowY)
+        isLockedClickThrough = try c.decodeIfPresent(Bool.self, forKey: .isLockedClickThrough) ?? d.isLockedClickThrough
+
+        shiftMode = try c.decodeIfPresent(ShiftMode.self, forKey: .shiftMode) ?? d.shiftMode
+        dayStartHour = try c.decodeIfPresent(Int.self, forKey: .dayStartHour) ?? d.dayStartHour
+        dayStartMinute = try c.decodeIfPresent(Int.self, forKey: .dayStartMinute) ?? d.dayStartMinute
+        nightStartHour = try c.decodeIfPresent(Int.self, forKey: .nightStartHour) ?? d.nightStartHour
+        nightStartMinute = try c.decodeIfPresent(Int.self, forKey: .nightStartMinute) ?? d.nightStartMinute
+
+        dayCatVariant = try c.decodeIfPresent(CatVariant.self, forKey: .dayCatVariant) ?? d.dayCatVariant
+        nightCatVariant = try c.decodeIfPresent(CatVariant.self, forKey: .nightCatVariant) ?? d.nightCatVariant
+        fixedCatVariant = try c.decodeIfPresent(CatVariant.self, forKey: .fixedCatVariant) ?? d.fixedCatVariant
+
+        keyboardTheme = try c.decodeIfPresent(KeyboardThemeKind.self, forKey: .keyboardTheme) ?? d.keyboardTheme
+        accessory = try c.decodeIfPresent(CatAccessoryKind.self, forKey: .accessory) ?? d.accessory
+        outfits = try c.decodeIfPresent([Int: CatOutfit].self, forKey: .outfits)
+
+        showBubbles = try c.decodeIfPresent(Bool.self, forKey: .showBubbles) ?? d.showBubbles
+        bubbleFilter = try c.decodeIfPresent(BubbleFilterMode.self, forKey: .bubbleFilter) ?? d.bubbleFilter
+        showScrollBubbles = try c.decodeIfPresent(Bool.self, forKey: .showScrollBubbles) ?? d.showScrollBubbles
+        fullscreenBehavior = try c.decodeIfPresent(FullscreenBehavior.self, forKey: .fullscreenBehavior) ?? d.fullscreenBehavior
+
+        privacyMaskStyle = try c.decodeIfPresent(PrivacyMaskStyle.self, forKey: .privacyMaskStyle) ?? d.privacyMaskStyle
+        manualPrivacy = try c.decodeIfPresent(Bool.self, forKey: .manualPrivacy) ?? d.manualPrivacy
+
+        soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? d.soundEnabled
+        soundTyping = try c.decodeIfPresent(Bool.self, forKey: .soundTyping) ?? d.soundTyping
+        soundInteract = try c.decodeIfPresent(Bool.self, forKey: .soundInteract) ?? d.soundInteract
+        soundVolume = try c.decodeIfPresent(Double.self, forKey: .soundVolume) ?? d.soundVolume
+        soundProfile = try c.decodeIfPresent(SoundProfileKind.self, forKey: .soundProfile) ?? d.soundProfile
+
+        statsOverlayMode = try c.decodeIfPresent(StatsOverlayMode.self, forKey: .statsOverlayMode) ?? d.statsOverlayMode
+        restReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .restReminderEnabled) ?? d.restReminderEnabled
+        restReminderMinutes = try c.decodeIfPresent(Int.self, forKey: .restReminderMinutes) ?? d.restReminderMinutes
+
+        snapToEdges = try c.decodeIfPresent(Bool.self, forKey: .snapToEdges) ?? d.snapToEdges
+        autoDockToEdges = try c.decodeIfPresent(Bool.self, forKey: .autoDockToEdges) ?? d.autoDockToEdges
+        altDragWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .altDragWhenLocked) ?? d.altDragWhenLocked
+        autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? d.autoStart
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? d.autoCheckUpdates
+        skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) ?? d.skippedUpdateVersion
+        lastSettingsTab = try c.decodeIfPresent(Int.self, forKey: .lastSettingsTab) ?? d.lastSettingsTab
+
+        privacyHotkey = try c.decodeIfPresent(MacHotkeyBinding.self, forKey: .privacyHotkey) ?? d.privacyHotkey
+        lockHotkey = try c.decodeIfPresent(MacHotkeyBinding.self, forKey: .lockHotkey) ?? d.lockHotkey
+        muteHotkey = try c.decodeIfPresent(MacHotkeyBinding.self, forKey: .muteHotkey) ?? d.muteHotkey
+        nextCatHotkey = try c.decodeIfPresent(MacHotkeyBinding.self, forKey: .nextCatHotkey) ?? d.nextCatHotkey
+    }
 
     mutating func clamp() {
         scale = min(max(scale, 0.5), 2.0)

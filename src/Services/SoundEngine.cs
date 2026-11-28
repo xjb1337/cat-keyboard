@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using CatKeyboard.Models;
@@ -32,6 +33,8 @@ namespace CatKeyboard.Services
         private const int BufferCount = 4;
         private const int BufferSamples = 448; // ~20ms per chunk for snappy low-latency feel
         private const int MaxVoices = 12;
+        private const double IdleSuspendSeconds = 60.0;
+        private const double DeviceStallTimeoutSeconds = 0.65;
 
         private const uint WAVE_MAPPER = 0xFFFFFFFFu;
         private const uint CALLBACK_EVENT = 0x00050000u;
@@ -99,16 +102,19 @@ namespace CatKeyboard.Services
         private readonly Random _rng = new Random();
 
         private volatile bool _enabled;
+        private volatile bool _audioOutputAuthorized;
         private volatile float _masterVolume = 0.55f;
         private volatile int _soundProfileValue = 0;
         private volatile bool _running;
         private volatile bool _disposed;
+        private long _lastActivityTick;
 
         private Thread _audioThread;
         private AutoResetEvent _bufferEvent;
 
         public SoundEngine()
         {
+            _lastActivityTick = Stopwatch.GetTimestamp();
             PreSynthesizeClips();
         }
 
@@ -118,6 +124,7 @@ namespace CatKeyboard.Services
             set
             {
                 if (_disposed) return;
+                _audioOutputAuthorized = value;
                 if (_enabled == value) return;
                 _enabled = value;
                 if (value)
@@ -314,6 +321,8 @@ namespace CatKeyboard.Services
 
         private void EnqueueVoice(float[] clip, double pitch, float gain)
         {
+            Interlocked.Exchange(ref _lastActivityTick, Stopwatch.GetTimestamp());
+            bool shouldWake = false;
             lock (_lock)
             {
                 if (_voices.Count >= MaxVoices)
@@ -327,14 +336,31 @@ namespace CatKeyboard.Services
                     PitchRatio = pitch,
                     Gain = gain
                 });
+                shouldWake = _audioOutputAuthorized && _enabled && !_disposed && !_running;
             }
+            if (shouldWake)
+            {
+                StartAudioThread();
+            }
+        }
+
+        private bool IsIdleExpired()
+        {
+            lock (_lock)
+            {
+                if (_voices.Count > 0) return false;
+            }
+            long last = Interlocked.Read(ref _lastActivityTick);
+            double idleSec = (Stopwatch.GetTimestamp() - last) / (double)Stopwatch.Frequency;
+            return idleSec >= IdleSuspendSeconds;
         }
 
         private void StartAudioThread()
         {
+            Interlocked.Exchange(ref _lastActivityTick, Stopwatch.GetTimestamp());
             lock (_lock)
             {
-                if (_running || _disposed) return;
+                if (_running || _disposed || !_audioOutputAuthorized || !_enabled) return;
                 _running = true;
                 _bufferEvent = new AutoResetEvent(false);
                 _audioThread = new Thread(AudioThreadLoop);
@@ -372,7 +398,6 @@ namespace CatKeyboard.Services
 
         private void AudioThreadLoop()
         {
-            IntPtr hWaveOut = IntPtr.Zero;
             AutoResetEvent ev;
             lock (_lock)
             {
@@ -391,84 +416,149 @@ namespace CatKeyboard.Services
                 cbSize = 0
             };
 
-            IntPtr eventHandle = ev.SafeWaitHandle.DangerousGetHandle();
-            int openRes = waveOutOpen(out hWaveOut, WAVE_MAPPER, ref fmt, eventHandle, IntPtr.Zero, CALLBACK_EVENT);
-            if (openRes != 0 || hWaveOut == IntPtr.Zero)
-            {
-                _running = false;
-                try { ev.Dispose(); } catch { }
-                return;
-            }
-
             uint hdrSize = (uint)Marshal.SizeOf(typeof(WAVEHDR));
-            short[][] pcmBuffers = new short[BufferCount][];
-            GCHandle[] pcmHandles = new GCHandle[BufferCount];
-            IntPtr[] hdrPtrs = new IntPtr[BufferCount];
-            bool[] prepared = new bool[BufferCount];
+            int retryDelayMs = 200;
 
             try
             {
-                for (int i = 0; i < BufferCount; i++)
+                while (_running && _enabled && !_disposed)
                 {
-                    pcmBuffers[i] = new short[BufferSamples];
-                    pcmHandles[i] = GCHandle.Alloc(pcmBuffers[i], GCHandleType.Pinned);
-                    hdrPtrs[i] = Marshal.AllocHGlobal((int)hdrSize);
-
-                    WAVEHDR hdr = new WAVEHDR
+                    if (IsIdleExpired())
                     {
-                        lpData = pcmHandles[i].AddrOfPinnedObject(),
-                        dwBufferLength = (uint)(BufferSamples * 2),
-                        dwFlags = 0
-                    };
-                    Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
-
-                    if (waveOutPrepareHeader(hWaveOut, hdrPtrs[i], hdrSize) == 0)
-                    {
-                        prepared[i] = true;
-                        MixIntoBuffer(pcmBuffers[i]);
-                        waveOutWrite(hWaveOut, hdrPtrs[i], hdrSize);
+                        break;
                     }
-                }
 
-                while (_running)
-                {
-                    ev.WaitOne(25);
-                    if (!_running) break;
-
-                    for (int i = 0; i < BufferCount; i++)
+                    IntPtr hWaveOut = IntPtr.Zero;
+                    IntPtr eventHandle = ev.SafeWaitHandle.DangerousGetHandle();
+                    int openRes = waveOutOpen(out hWaveOut, WAVE_MAPPER, ref fmt, eventHandle, IntPtr.Zero, CALLBACK_EVENT);
+                    if (openRes != 0 || hWaveOut == IntPtr.Zero)
                     {
-                        if (!prepared[i]) continue;
-                        WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(hdrPtrs[i], typeof(WAVEHDR));
-                        if ((hdr.dwFlags & WHDR_DONE) != 0)
+                        ev.WaitOne(retryDelayMs);
+                        retryDelayMs = Math.Min(2000, retryDelayMs * 2);
+                        continue;
+                    }
+
+                    retryDelayMs = 200;
+                    short[][] pcmBuffers = new short[BufferCount][];
+                    GCHandle[] pcmHandles = new GCHandle[BufferCount];
+                    IntPtr[] hdrPtrs = new IntPtr[BufferCount];
+                    bool[] prepared = new bool[BufferCount];
+
+                    try
+                    {
+                        for (int i = 0; i < BufferCount; i++)
                         {
-                            MixIntoBuffer(pcmBuffers[i]);
-                            waveOutWrite(hWaveOut, hdrPtrs[i], hdrSize);
+                            pcmBuffers[i] = new short[BufferSamples];
+                            pcmHandles[i] = GCHandle.Alloc(pcmBuffers[i], GCHandleType.Pinned);
+                            hdrPtrs[i] = Marshal.AllocHGlobal((int)hdrSize);
+
+                            WAVEHDR hdr = new WAVEHDR
+                            {
+                                lpData = pcmHandles[i].AddrOfPinnedObject(),
+                                dwBufferLength = (uint)(BufferSamples * 2),
+                                dwFlags = 0
+                            };
+                            Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
+
+                            if (waveOutPrepareHeader(hWaveOut, hdrPtrs[i], hdrSize) == 0)
+                            {
+                                prepared[i] = true;
+                                MixIntoBuffer(pcmBuffers[i]);
+                                if (waveOutWrite(hWaveOut, hdrPtrs[i], hdrSize) != 0)
+                                {
+                                    throw new InvalidOperationException("waveOutWrite failed on initial prime");
+                                }
+                            }
+                        }
+
+                        long lastBufferDoneTick = Stopwatch.GetTimestamp();
+
+                        while (_running && _enabled && !_disposed)
+                        {
+                            ev.WaitOne(25);
+                            if (!_running || !_enabled || _disposed) break;
+
+                            bool anyDone = false;
+                            bool deviceLost = false;
+                            for (int i = 0; i < BufferCount; i++)
+                            {
+                                if (!prepared[i]) continue;
+                                WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(hdrPtrs[i], typeof(WAVEHDR));
+                                if ((hdr.dwFlags & WHDR_DONE) != 0)
+                                {
+                                    anyDone = true;
+                                    MixIntoBuffer(pcmBuffers[i]);
+                                    if (waveOutWrite(hWaveOut, hdrPtrs[i], hdrSize) != 0)
+                                    {
+                                        deviceLost = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            long nowTick = Stopwatch.GetTimestamp();
+                            if (anyDone)
+                            {
+                                lastBufferDoneTick = nowTick;
+                            }
+                            else if ((nowTick - lastBufferDoneTick) / (double)Stopwatch.Frequency >= DeviceStallTimeoutSeconds)
+                            {
+                                // Output device disconnected or stalled (e.g., Bluetooth headset switch)
+                                deviceLost = true;
+                            }
+
+                            if (deviceLost)
+                            {
+                                break;
+                            }
+
+                            if (IsIdleExpired())
+                            {
+                                _running = false;
+                                break;
+                            }
                         }
                     }
+                    catch
+                    {
+                        if (_running && _enabled && !_disposed)
+                        {
+                            ev.WaitOne(150);
+                        }
+                    }
+                    finally
+                    {
+                        try { waveOutReset(hWaveOut); } catch { }
+                        for (int i = 0; i < BufferCount; i++)
+                        {
+                            if (prepared[i] && hdrPtrs[i] != IntPtr.Zero)
+                            {
+                                try { waveOutUnprepareHeader(hWaveOut, hdrPtrs[i], hdrSize); } catch { }
+                            }
+                            if (hdrPtrs[i] != IntPtr.Zero)
+                            {
+                                Marshal.FreeHGlobal(hdrPtrs[i]);
+                            }
+                            if (pcmHandles[i].IsAllocated)
+                            {
+                                pcmHandles[i].Free();
+                            }
+                        }
+                        try { waveOutClose(hWaveOut); } catch { }
+                    }
                 }
-            }
-            catch
-            {
             }
             finally
             {
-                try { waveOutReset(hWaveOut); } catch { }
-                for (int i = 0; i < BufferCount; i++)
+                lock (_lock)
                 {
-                    if (prepared[i] && hdrPtrs[i] != IntPtr.Zero)
+                    if (object.ReferenceEquals(_audioThread, Thread.CurrentThread))
                     {
-                        try { waveOutUnprepareHeader(hWaveOut, hdrPtrs[i], hdrSize); } catch { }
-                    }
-                    if (hdrPtrs[i] != IntPtr.Zero)
-                    {
-                        Marshal.FreeHGlobal(hdrPtrs[i]);
-                    }
-                    if (pcmHandles[i].IsAllocated)
-                    {
-                        pcmHandles[i].Free();
+                        _running = false;
+                        _audioThread = null;
+                        _bufferEvent = null;
                     }
                 }
-                try { waveOutClose(hWaveOut); } catch { }
                 try { ev.Dispose(); } catch { }
             }
         }
@@ -481,6 +571,7 @@ namespace CatKeyboard.Services
             lock (_lock)
             {
                 if (_voices.Count == 0) return;
+                Interlocked.Exchange(ref _lastActivityTick, Stopwatch.GetTimestamp());
 
                 for (int i = 0; i < dest.Length; i++)
                 {
@@ -884,6 +975,7 @@ namespace CatKeyboard.Services
         {
             if (_disposed) return;
             _disposed = true;
+            _audioOutputAuthorized = false;
             _enabled = false;
             StopAudioThread(false);
         }

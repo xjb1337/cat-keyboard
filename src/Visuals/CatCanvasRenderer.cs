@@ -59,6 +59,8 @@ namespace CatKeyboard.Visuals
     {
         public const double LogicalWidth = 410.0;
         public const double LogicalHeight = 346.0;
+        public const double PeekLogicalWidth = 76.0;
+        public const double PeekLogicalHeight = 132.0;
 
         // Hover Mini-Toolbar geometry (tucked cleanly along bottom desk bevel)
         private const double TbX = 123.0;
@@ -71,6 +73,17 @@ namespace CatKeyboard.Visuals
         private readonly BubbleManager _bubbles = new BubbleManager();
         private readonly FullKeyboardModel _keyboard = new FullKeyboardModel();
         private readonly Random _rng = new Random();
+        private readonly Dictionary<uint, SolidColorBrush> _brushCache = new Dictionary<uint, SolidColorBrush>(128);
+        private readonly Dictionary<ulong, Pen> _penCache = new Dictionary<ulong, Pen>(128);
+
+        private DrawingGroup _cachedStaticDeskKb;
+        private CatVariant _cachedKbVariant;
+        private KeyboardThemeKind _cachedKbTheme;
+        private bool _cachedCompactLegends;
+        private double _cachedKbDpi;
+
+        private static readonly PathGeometry DeskTopGeometry = CreateDeskTopGeometry();
+        private static readonly PathGeometry DeskBevelGeometry = CreateDeskBevelGeometry();
 
         private CatVariant _activeVariant = CatVariant.White;
         private CatVariant _fromVariant = CatVariant.White;
@@ -86,33 +99,66 @@ namespace CatKeyboard.Visuals
         private double _idleSeconds;
         private bool _isSleeping;
         public bool IsSleeping { get { return _isSleeping; } }
-        private double _nextScrollFlick;
         private double _sleepBlend;
         private double _wakeBounce;
         private double _wakeStrength;
 
-        // Blinking & ear twitch
+        // Blinking & ear twitch (spring-driven)
         private double _blinkCountdown = 2.6;
         private double _blinkProgress;
         private double _earTwitchCountdown = 4.0;
         private double _leftEarAngle;
+        private double _leftEarVel;
         private double _rightEarAngle;
+        private double _rightEarVel;
 
-        // Typing excitement
+        // Typing excitement & rhythm
         private readonly Queue<double> _recentPressTimes = new Queue<double>();
         private double _excitement;
+        private double _focusBlend;
+        private double _typingSway;
+        private double _deskJolt;
 
-        // Paw states with exact 2D key targeting on full keyboard
+        // Second-order body & head springs
+        private double _headBounceY;
+        private double _headBounceVel;
+        private double _headTiltSpring;
+        private double _headTiltVel;
+        private double _bodySquash;
+        private double _bodySquashVel;
+
+        // Tail, drowsy/yawn transition, and idle curiosity micro-actions
+        private double _tailPhase;
+        private double _drowsyBlend;
+        private double _yawnTimer;
+        private const double YawnDuration = 1.9;
+        private bool _hasYawnedThisIdle;
+        private double _idleActionCooldown = 5.0;
+        private double _idleLookTimer;
+        private double _idleLookDir;
+        private double _blepTimer;
+        private double _staggerEarTimer;
+        private int _staggerEarSide;
+
+        // Paw states with smooth 2D pursuit & arc strike on full keyboard
         private double _leftPawDown;
         private double _leftPawHoldTimer;
         private double _leftTargetNormX = 0.24;
         private double _leftTargetNormY = 0.50;
+        private double _leftCurrNormX = 0.24;
+        private double _leftCurrNormY = 0.50;
+        private double _leftImpact;
+        private bool _leftHeavyTap;
         private double _leftSparkTimer;
 
         private double _rightPawDown;
         private double _rightPawHoldTimer;
         private double _rightTargetNormX = 0.72;
         private double _rightTargetNormY = 0.50;
+        private double _rightCurrNormX = 0.72;
+        private double _rightCurrNormY = 0.50;
+        private double _rightImpact;
+        private bool _rightHeavyTap;
         private double _rightSparkTimer;
 
         private bool _altPawToggle;
@@ -162,6 +208,13 @@ namespace CatKeyboard.Visuals
         private double _toolbarBlend;
         private double _statsPillBlend;
         private WidgetToolbarAction _hoveredToolbarAction = WidgetToolbarAction.None;
+
+        // Edge-docked peeking state
+        private EdgeDockSide _dockSide = EdgeDockSide.None;
+        private double _peekHoverBlend;
+        private bool _isPeekHovered;
+        private double _peekPullOffset;
+        private double _popOutBounce;
 
         public event Action<CatSoundEffect> SoundRequested;
         public event Action<CatVariant> MeowRequested;
@@ -223,8 +276,12 @@ namespace CatKeyboard.Visuals
             WakeUp();
             _leftTargetNormX = 0.24;
             _leftTargetNormY = 0.50;
-            _leftPawDown = 1.0;
-            _leftPawHoldTimer = 0.11;
+            _leftHeavyTap = false;
+            _leftPawDown = Math.Max(_leftPawDown, 0.35);
+            _leftPawHoldTimer = 0.10;
+            _leftImpact = Math.Max(_leftImpact, 0.55);
+            _headBounceVel += 20.0;
+            _bodySquashVel += 0.20;
         }
 
         private const double KbX = 124.0;
@@ -271,6 +328,131 @@ namespace CatKeyboard.Visuals
         public CatVariant CurrentVariant
         {
             get { return _isHandoverActive ? _toVariant : _activeVariant; }
+        }
+
+        public bool CanThrottleFrameRate
+        {
+            get
+            {
+                if (_dockSide != EdgeDockSide.None)
+                {
+                    return !_isPeekHovered &&
+                        _peekHoverBlend < 0.01 &&
+                        _peekPullOffset < 0.1 &&
+                        _blinkProgress <= 0.0 &&
+                        Math.Abs(_leftEarAngle) < 0.5 &&
+                        Math.Abs(_rightEarAngle) < 0.5;
+                }
+
+                return _isSleeping &&
+                    _sleepBlend > 0.985 &&
+                    !_isHandoverActive &&
+                    _particles.Count == 0 &&
+                    _bubbles.Items.Count == 0 &&
+                    _leftPawDown < 0.01 &&
+                    _rightPawDown < 0.01 &&
+                    _mouseModeBlend < 0.01 &&
+                    (_toolbarBlend < 0.01 || _toolbarBlend > 0.99) &&
+                    _wakeBounce <= 0.0 &&
+                    _petIntensity < 0.01 &&
+                    !_keyboard.HasActiveGlow &&
+                    _mouseLeftGlow < 0.01 &&
+                    _mouseRightGlow < 0.01 &&
+                    _mouseWheelGlow < 0.01 &&
+                    _mouseSideGlow < 0.01 &&
+                    _bellAngle > -0.5 && _bellAngle < 0.5 &&
+                    _bellVelocity > -1.0 && _bellVelocity < 1.0 &&
+                    _noseBoopTimer <= 0.0 &&
+                    _highFiveLeftTimer <= 0.0 &&
+                    _highFiveRightTimer <= 0.0 &&
+                    _yawnTimer <= 0.0 &&
+                    _deskJolt < 0.01 &&
+                    _drowsyBlend < 0.01 &&
+                    _blepTimer <= 0.0 &&
+                    _idleLookTimer <= 0.0 &&
+                    Math.Abs(_headBounceY) < 0.15 &&
+                    Math.Abs(_headBounceVel) < 0.8 &&
+                    Math.Abs(_bodySquash) < 0.005 &&
+                    Math.Abs(_bodySquashVel) < 0.05 &&
+                    Math.Abs(_leftEarAngle) < 0.6 &&
+                    Math.Abs(_leftEarVel) < 1.5 &&
+                    Math.Abs(_rightEarAngle) < 0.6 &&
+                    Math.Abs(_rightEarVel) < 1.5 &&
+                    _leftImpact < 0.01 &&
+                    _rightImpact < 0.01;
+            }
+        }
+
+        public EdgeDockSide DockSide
+        {
+            get { return _dockSide; }
+            set
+            {
+                if (_dockSide == value) return;
+                _dockSide = value;
+                _peekHoverBlend = 0.0;
+                _isPeekHovered = false;
+                _peekPullOffset = 0.0;
+                if (value == EdgeDockSide.None)
+                {
+                    Width = LogicalWidth;
+                    Height = LogicalHeight;
+                }
+                else
+                {
+                    Width = PeekLogicalWidth;
+                    Height = PeekLogicalHeight;
+                    _isSleeping = false;
+                    _sleepBlend = 0.0;
+                    _idleSeconds = 0.0;
+                    _heldKeys.Clear();
+                    foreach (KeyCapSpec key in _keyboard.Keys)
+                    {
+                        key.IsHeld = false;
+                        key.Glow = 0;
+                    }
+                    _bubbles.ClearInputBubbles();
+                }
+                InvalidateVisual();
+            }
+        }
+
+        public double PeekPullOffset
+        {
+            get { return _peekPullOffset; }
+            set { _peekPullOffset = Clamp(value, 0.0, 14.0); }
+        }
+
+        public void UpdatePeekHover(Point localPt, bool insidePeek)
+        {
+            _isPeekHovered = insidePeek;
+            if (insidePeek)
+            {
+                double anchorX = 12.0 + _peekHoverBlend * 11.0 + Clamp(_peekPullOffset, 0.0, 14.0);
+                double anchorY = 66.0;
+                double dx = localPt.X - anchorX;
+                double dy = localPt.Y - anchorY;
+                // Map screen cursor into head-local coordinates (head is rotated ~86 deg clockwise on left edge)
+                double headDx = dy;
+                double headDy = (_dockSide == EdgeDockSide.Right) ? -(PeekLogicalWidth - localPt.X - anchorX) : -dx;
+                _cursorGazeX = Clamp(headDx / 40.0, -1.0, 1.0);
+                _cursorGazeY = Clamp(headDy / 40.0, -1.0, 1.0);
+                _cursorNearBlend = 1.0;
+            }
+        }
+
+        public void TriggerPopOutBounce()
+        {
+            WakeUp();
+            _popOutBounce = 1.0;
+            _wakeStrength = 0.85;
+            _wakeBounce = 1.0;
+            _headBounceVel = -70.0;
+            _bodySquashVel = -0.85;
+            _leftEarVel = -110.0;
+            _rightEarVel = 110.0;
+            SpawnParticle(ParticleKind.Heart, 184.0, 134.0, -18.0, -34.0, 1.05, 7.2, Color.FromRgb(255, 118, 158));
+            SpawnParticle(ParticleKind.Sparkle, 224.0, 130.0, 18.0, -34.0, 0.95, 5.6, Color.FromRgb(255, 214, 102));
         }
 
         public void SetInitialVariant(CatVariant variant)
@@ -378,22 +560,46 @@ namespace CatKeyboard.Visuals
                 keyNormY = 0.90;
             }
 
+            bool isHeavy = (vk == 0x0D || vk == 0x20);
             if (side == PawSide.Left)
             {
                 _leftTargetNormX = Clamp(keyNormX, 0.04, 0.52);
                 _leftTargetNormY = Clamp(keyNormY, 0.08, 0.94);
-                _leftPawDown = 1.0;
-                _leftPawHoldTimer = 0.11;
-                if (!isRepeat) _leftSparkTimer = 0.14;
+                _leftHeavyTap = isHeavy;
+                _leftPawDown = Math.Max(_leftPawDown, 0.35);
+                _leftPawHoldTimer = isHeavy ? 0.13 : 0.10;
+                if (!isRepeat)
+                {
+                    _leftImpact = isHeavy ? 1.0 : 0.65;
+                    _leftSparkTimer = 0.14;
+                }
             }
             else
             {
                 _mouseActivityTimer = 0.0;
                 _rightTargetNormX = Clamp(keyNormX, 0.48, 0.96);
                 _rightTargetNormY = Clamp(keyNormY, 0.08, 0.94);
-                _rightPawDown = 1.0;
-                _rightPawHoldTimer = 0.11;
-                if (!isRepeat) _rightSparkTimer = 0.14;
+                _rightHeavyTap = isHeavy;
+                _rightPawDown = Math.Max(_rightPawDown, 0.35);
+                _rightPawHoldTimer = isHeavy ? 0.13 : 0.10;
+                if (!isRepeat)
+                {
+                    _rightImpact = isHeavy ? 1.0 : 0.65;
+                    _rightSparkTimer = 0.14;
+                }
+            }
+
+            if (!isRepeat)
+            {
+                _headBounceVel += isHeavy ? 52.0 : 24.0;
+                _bodySquashVel += isHeavy ? 0.62 : 0.24;
+                _typingSway = (side == PawSide.Left) ? -1.0 : 1.0;
+                if (isHeavy)
+                {
+                    _deskJolt = Math.Max(_deskJolt, (vk == 0x0D) ? 1.0 : 0.65);
+                    _leftEarVel -= 42.0;
+                    _rightEarVel += 42.0;
+                }
             }
         }
 
@@ -405,13 +611,13 @@ namespace CatKeyboard.Visuals
 
         public void OnMouseMove(double normX, double normY)
         {
-            double tx = (normX - 0.5) * 2.0;
-            double ty = (normY - 0.5) * 2.0;
-            if (Math.Abs(tx - _mouseTargetX) > 0.015 || Math.Abs(ty - _mouseTargetY) > 0.015)
+            double tx = Clamp((normX - 0.5) * 2.0, -1.0, 1.0);
+            double ty = Clamp((normY - 0.5) * 2.0, -1.0, 1.0);
+            double threshold = _isSleeping ? 0.045 : 0.015;
+            if (Math.Abs(tx - _mouseTargetX) > threshold || Math.Abs(ty - _mouseTargetY) > threshold)
             {
-                _mouseTargetX = Clamp(tx, -1.0, 1.0);
-                _mouseTargetY = Clamp(ty, -1.0, 1.0);
-                if (_isSleeping) return;
+                _mouseTargetX = tx;
+                _mouseTargetY = ty;
                 WakeUp();
                 _mouseActivityTimer = 2.0;
             }
@@ -424,6 +630,8 @@ namespace CatKeyboard.Visuals
             _mouseActivityTimer = 2.4;
             _mouseClickPress = 1.0;
             _rightSparkTimer = 0.13;
+            _headBounceVel += 16.0;
+            _bodySquashVel += 0.16;
 
             switch (button)
             {
@@ -458,15 +666,7 @@ namespace CatKeyboard.Visuals
 
         public void OnMouseWheel(int delta)
         {
-            if (_isSleeping)
-            {
-                if (_elapsed >= _nextScrollFlick)
-                {
-                    if (delta > 0) _leftEarAngle = -8.0; else _rightEarAngle = 8.0;
-                    _nextScrollFlick = _elapsed + 0.65;
-                }
-                return;
-            }
+            WakeUp();
             _mouseActivityTimer = 2.0;
             _mouseWheelGlow = 1.0;
             _mouseWheelNudge = delta > 0 ? -3.0 : 3.0;
@@ -482,13 +682,20 @@ namespace CatKeyboard.Visuals
                 {
                     _wakeStrength = Clamp(_sleepBlend, 0.25, 1.0);
                     _wakeBounce = 1.0;
-                    _leftEarAngle = -4.5 * _wakeStrength;
-                    _rightEarAngle = 4.5 * _wakeStrength;
+                    _headBounceVel = -52.0 * _wakeStrength;
+                    _bodySquashVel = -0.68 * _wakeStrength;
+                    _leftEarVel = -90.0 * _wakeStrength;
+                    _rightEarVel = 90.0 * _wakeStrength;
                     _blinkProgress = 0.0;
                     if (_blinkCountdown < 1.2) _blinkCountdown = 1.2;
                 }
             }
             _idleSeconds = 0.0;
+            _drowsyBlend = 0.0;
+            _yawnTimer = 0.0;
+            _hasYawnedThisIdle = false;
+            _idleLookTimer = 0.0;
+            _blepTimer = 0.0;
         }
 
         public bool IsPointOnCatInteractiveArea(Point localPt)
@@ -730,9 +937,12 @@ namespace CatKeyboard.Visuals
             {
                 case CatHoverZone.Nose:
                     _noseBoopTimer = 1.0;
+                    _blepTimer = 0.75;
                     _wakeBounce = 0.85;
-                    _leftEarAngle = -16.0;
-                    _rightEarAngle = 16.0;
+                    _headBounceVel = -45.0;
+                    _bodySquashVel = 0.55;
+                    _leftEarVel = -160.0;
+                    _rightEarVel = 160.0;
                     SpawnParticle(ParticleKind.Ring, 202.0, 184.0, 0.0, 0.0, 0.42, 16.0, Color.FromRgb(255, 132, 168));
                     SpawnParticle(ParticleKind.Sparkle, 192.0, 174.0, -22.0, -24.0, 0.72, 5.0, Color.FromRgb(255, 214, 102));
                     SpawnParticle(ParticleKind.Sparkle, 214.0, 174.0, 22.0, -24.0, 0.72, 5.0, Color.FromRgb(255, 214, 102));
@@ -1009,6 +1219,62 @@ namespace CatKeyboard.Visuals
         {
             if (dt > 0.05) dt = 0.05;
             _elapsed += dt;
+
+            if (_popOutBounce > 0.0)
+            {
+                _popOutBounce = Math.Max(0.0, _popOutBounce - dt * 2.4);
+            }
+
+            if (_dockSide != EdgeDockSide.None)
+            {
+                _idleSeconds = 0.0;
+                _isSleeping = false;
+                _sleepBlend = 0.0;
+                _drowsyBlend = 0.0;
+                _yawnTimer = 0.0;
+                _blepTimer = 0.0;
+                _idleLookTimer = 0.0;
+                _breathPhase += dt * 1.9;
+                if (_breathPhase > Math.PI * 2000.0) _breathPhase -= Math.PI * 2000.0;
+
+                double hoverTarget = _isPeekHovered ? 1.0 : 0.0;
+                _peekHoverBlend = Damp(_peekHoverBlend, hoverTarget, 12.0, dt);
+                if (!_isPeekHovered)
+                {
+                    _cursorNearBlend = Damp(_cursorNearBlend, 0.35, 6.0, dt);
+                    _cursorGazeX = Damp(_cursorGazeX, 0.0, 6.0, dt);
+                    _cursorGazeY = Damp(_cursorGazeY, -0.35, 6.0, dt);
+                }
+
+                if (_blinkProgress > 0.0)
+                {
+                    _blinkProgress -= dt * 4.5;
+                    if (_blinkProgress < 0.0) _blinkProgress = 0.0;
+                }
+                else
+                {
+                    _blinkCountdown -= dt;
+                    if (_blinkCountdown <= 0.0)
+                    {
+                        _blinkProgress = 1.0;
+                        _blinkCountdown = 2.4 + _rng.NextDouble() * 4.0;
+                    }
+                }
+
+                _earTwitchCountdown -= dt;
+                if (_earTwitchCountdown <= 0.0)
+                {
+                    if (_rng.NextDouble() < 0.5) _leftEarVel -= 140.0;
+                    else _rightEarVel += 140.0;
+                    _earTwitchCountdown = 2.8 + _rng.NextDouble() * 4.8;
+                }
+                StepSpring(ref _leftEarAngle, ref _leftEarVel, 0.0, 180.0, 14.0, dt);
+                StepSpring(ref _rightEarAngle, ref _rightEarVel, 0.0, 180.0, 14.0, dt);
+
+                InvalidateVisual();
+                return;
+            }
+
             _idleSeconds += dt;
 
             if (_idleSeconds > 25.0 && !_isHandoverActive)
@@ -1017,9 +1283,30 @@ namespace CatKeyboard.Visuals
             }
             double sleepTarget = _isSleeping ? 1.0 : 0.0;
             double sleepRate = _isSleeping ? 1.8 : 3.2;
-            _sleepBlend += (sleepTarget - _sleepBlend) * Math.Min(1.0, dt * sleepRate);
+            _sleepBlend = Damp(_sleepBlend, sleepTarget, sleepRate, dt);
 
-            double breathRate = 1.9 - _sleepBlend * 0.75;
+            if (!_isSleeping && !_isHandoverActive && _idleSeconds > 17.0)
+            {
+                _drowsyBlend = SmoothStep(17.0, 24.5, _idleSeconds);
+                if (_idleSeconds >= 19.5 && !_hasYawnedThisIdle)
+                {
+                    _hasYawnedThisIdle = true;
+                    _yawnTimer = YawnDuration;
+                    _bodySquashVel -= 0.45;
+                    _headBounceVel -= 26.0;
+                }
+            }
+            else if (_isSleeping)
+            {
+                _drowsyBlend = Damp(_drowsyBlend, 0.0, 6.0, dt);
+            }
+            else
+            {
+                _drowsyBlend = Damp(_drowsyBlend, 0.0, 10.0, dt);
+            }
+            if (_yawnTimer > 0.0) _yawnTimer = Math.Max(0.0, _yawnTimer - dt);
+
+            double breathRate = 1.9 - _drowsyBlend * 0.35 - _sleepBlend * 0.75 + _excitement * 0.45;
             _breathPhase += dt * breathRate;
             if (_breathPhase > Math.PI * 2000.0)
             {
@@ -1063,7 +1350,54 @@ namespace CatKeyboard.Visuals
             double targetExcite = _recentPressTimes.Count >= 5
                 ? Clamp((_recentPressTimes.Count - 4.0) / 6.0, 0.0, 1.0)
                 : 0.0;
-            _excitement += (targetExcite - _excitement) * Math.Min(1.0, dt * 5.0);
+            _excitement = Damp(_excitement, targetExcite, 5.0, dt);
+
+            double focusTarget = _recentPressTimes.Count >= 4
+                ? Clamp((_recentPressTimes.Count - 3.0) / 5.0, 0.0, 1.0)
+                : 0.0;
+            _focusBlend = Damp(_focusBlend, focusTarget, 4.5, dt);
+
+            // Idle curiosity micro-actions (look around, staggered ear twitch, brief blep)
+            if (!_isSleeping && !_isHandoverActive && _idleSeconds > 3.0 && _idleSeconds < 16.5 &&
+                _mouseActivityTimer <= 0.0 && _hoverZone == CatHoverZone.None)
+            {
+                _idleActionCooldown -= dt;
+                if (_idleActionCooldown <= 0.0)
+                {
+                    double roll = _rng.NextDouble();
+                    if (roll < 0.48)
+                    {
+                        _idleLookTimer = 1.8;
+                        _idleLookDir = (_rng.NextDouble() < 0.5) ? -1.0 : 1.0;
+                        if (_idleLookDir < 0.0) _leftEarVel -= 95.0;
+                        else _rightEarVel += 95.0;
+                    }
+                    else if (roll < 0.78)
+                    {
+                        _leftEarVel -= 140.0;
+                        _staggerEarTimer = 0.14;
+                        _staggerEarSide = 1;
+                    }
+                    else
+                    {
+                        _blepTimer = 1.6;
+                        _idleLookTimer = 1.4;
+                        _idleLookDir = (_rng.NextDouble() < 0.5) ? -0.6 : 0.6;
+                    }
+                    _idleActionCooldown = 4.2 + _rng.NextDouble() * 4.5;
+                }
+            }
+            if (_idleLookTimer > 0.0) _idleLookTimer = Math.Max(0.0, _idleLookTimer - dt);
+            if (_blepTimer > 0.0) _blepTimer = Math.Max(0.0, _blepTimer - dt);
+            if (_staggerEarTimer > 0.0)
+            {
+                _staggerEarTimer -= dt;
+                if (_staggerEarTimer <= 0.0)
+                {
+                    if (_staggerEarSide > 0) _rightEarVel += 140.0;
+                    else _leftEarVel -= 140.0;
+                }
+            }
 
             if (_blinkProgress > 0.0)
             {
@@ -1080,22 +1414,58 @@ namespace CatKeyboard.Visuals
                 }
             }
 
-            _earTwitchCountdown -= dt;
-            if (_earTwitchCountdown <= 0.0)
+            if (!_isSleeping)
             {
-                if (_rng.NextDouble() < 0.5) _leftEarAngle = -10.0;
-                else _rightEarAngle = 10.0;
-                _earTwitchCountdown = 3.0 + _rng.NextDouble() * 5.0;
+                _earTwitchCountdown -= dt;
+                if (_earTwitchCountdown <= 0.0)
+                {
+                    if (_rng.NextDouble() < 0.5) _leftEarVel -= 145.0;
+                    else _rightEarVel += 145.0;
+                    _earTwitchCountdown = 3.0 + _rng.NextDouble() * 5.0;
+                }
             }
-            _leftEarAngle += (0.0 - _leftEarAngle) * Math.Min(1.0, dt * 14.0);
-            _rightEarAngle += (0.0 - _rightEarAngle) * Math.Min(1.0, dt * 14.0);
+            StepSpring(ref _leftEarAngle, ref _leftEarVel, 0.0, 180.0, 13.0, dt);
+            StepSpring(ref _rightEarAngle, ref _rightEarVel, 0.0, 180.0, 13.0, dt);
 
-            if (_leftPawHoldTimer > 0.0) _leftPawHoldTimer -= dt;
-            else _leftPawDown += (0.0 - _leftPawDown) * Math.Min(1.0, dt * 18.0);
+            double tailSpeed = 1.7 + _excitement * 4.2 + _petIntensity * 2.4 - _drowsyBlend * 0.7 - _sleepBlend * 1.1;
+            _tailPhase += dt * Math.Max(0.5, tailSpeed);
+            if (_tailPhase > Math.PI * 2000.0) _tailPhase -= Math.PI * 2000.0;
+
+            _typingSway = Damp(_typingSway, 0.0, 11.0, dt);
+            _deskJolt = Math.Max(0.0, _deskJolt - dt * 11.0);
+            _leftImpact = Math.Max(0.0, _leftImpact - dt * 8.5);
+            _rightImpact = Math.Max(0.0, _rightImpact - dt * 8.5);
+
+            StepSpring(ref _headBounceY, ref _headBounceVel, 0.0, 220.0, 18.0, dt);
+            _headBounceY = Clamp(_headBounceY, -9.0, 8.0);
+            StepSpring(ref _bodySquash, ref _bodySquashVel, 0.0, 260.0, 20.0, dt);
+            _bodySquash = Clamp(_bodySquash, -0.075, 0.085);
+
+            _leftCurrNormX = Damp(_leftCurrNormX, _leftTargetNormX, 28.0, dt);
+            _leftCurrNormY = Damp(_leftCurrNormY, _leftTargetNormY, 28.0, dt);
+            _rightCurrNormX = Damp(_rightCurrNormX, _rightTargetNormX, 28.0, dt);
+            _rightCurrNormY = Damp(_rightCurrNormY, _rightTargetNormY, 28.0, dt);
+
+            if (_leftPawHoldTimer > 0.0)
+            {
+                _leftPawHoldTimer -= dt;
+                _leftPawDown = Damp(_leftPawDown, 1.0, 38.0, dt);
+            }
+            else
+            {
+                _leftPawDown = Damp(_leftPawDown, 0.0, 14.5, dt);
+            }
             if (_leftSparkTimer > 0.0) _leftSparkTimer = Math.Max(0.0, _leftSparkTimer - dt);
 
-            if (_rightPawHoldTimer > 0.0) _rightPawHoldTimer -= dt;
-            else _rightPawDown += (0.0 - _rightPawDown) * Math.Min(1.0, dt * 18.0);
+            if (_rightPawHoldTimer > 0.0)
+            {
+                _rightPawHoldTimer -= dt;
+                _rightPawDown = Damp(_rightPawDown, 1.0, 38.0, dt);
+            }
+            else
+            {
+                _rightPawDown = Damp(_rightPawDown, 0.0, 14.5, dt);
+            }
             if (_rightSparkTimer > 0.0) _rightSparkTimer = Math.Max(0.0, _rightSparkTimer - dt);
 
             if (_mouseLeftHeld || _mouseRightHeld || _mouseMiddleHeld)
@@ -1103,24 +1473,40 @@ namespace CatKeyboard.Visuals
             else if (_mouseActivityTimer > 0.0)
                 _mouseActivityTimer = Math.Max(0.0, _mouseActivityTimer - dt);
 
-            double mouseModeTarget = (_mouseActivityTimer > 0.0) ? 1.0 : 0.0;
-            _mouseModeBlend += (mouseModeTarget - _mouseModeBlend) * Math.Min(1.0, dt * 12.0);
+            double mouseModeTarget = (!_isSleeping && _mouseActivityTimer > 0.0) ? 1.0 : 0.0;
+            _mouseModeBlend = Damp(_mouseModeBlend, mouseModeTarget, 12.0, dt);
 
-            _mouseCurrX += (_mouseTargetX - _mouseCurrX) * Math.Min(1.0, dt * 18.0);
-            _mouseCurrY += (_mouseTargetY - _mouseCurrY) * Math.Min(1.0, dt * 18.0);
+            _mouseCurrX = Damp(_mouseCurrX, _mouseTargetX, 18.0, dt);
+            _mouseCurrY = Damp(_mouseCurrY, _mouseTargetY, 18.0, dt);
 
             double clickTarget = (_mouseLeftHeld || _mouseRightHeld || _mouseMiddleHeld) ? 1.0 : 0.0;
-            _mouseClickPress += (clickTarget - _mouseClickPress) * Math.Min(1.0, dt * 16.0);
+            _mouseClickPress = Damp(_mouseClickPress, clickTarget, 16.0, dt);
 
             _keyboard.Update(dt);
             if (!_mouseLeftHeld && _mouseLeftGlow > 0.0) _mouseLeftGlow = Math.Max(0.0, _mouseLeftGlow - dt * 5.5);
             if (!_mouseRightHeld && _mouseRightGlow > 0.0) _mouseRightGlow = Math.Max(0.0, _mouseRightGlow - dt * 5.5);
             if (!_mouseMiddleHeld && _mouseWheelGlow > 0.0) _mouseWheelGlow = Math.Max(0.0, _mouseWheelGlow - dt * 5.0);
             if (_mouseSideGlow > 0.0) _mouseSideGlow = Math.Max(0.0, _mouseSideGlow - dt * 5.0);
-            _mouseWheelNudge += (0.0 - _mouseWheelNudge) * Math.Min(1.0, dt * 15.0);
+            _mouseWheelNudge = Damp(_mouseWheelNudge, 0.0, 15.0, dt);
 
             _bubbles.Update(dt);
             UpdateInteractions(dt);
+
+            double idleLookBlend = (_idleLookTimer > 0.0) ? Math.Sin(Clamp(_idleLookTimer / 1.8, 0.0, 1.0) * Math.PI) : 0.0;
+            double yawnProgress = (_yawnTimer > 0.0) ? (1.0 - _yawnTimer / YawnDuration) : 0.0;
+            double yawnFactor = (_yawnTimer > 0.0) ? Clamp(Math.Sin(yawnProgress * Math.PI) * 1.35, 0.0, 1.0) : 0.0;
+            double cursorTilt = _cursorNearBlend * _cursorGazeX * 3.4
+                + (_cheekSquishRight - _cheekSquishLeft) * 6.5
+                + Math.Sin(_elapsed * 4.5) * _petIntensity * 2.8;
+            double mouseTilt = -(_mouseCurrX * _mouseModeBlend * 2.6);
+            double targetTilt = Math.Sin(_elapsed * 0.9) * (1.0 - _sleepBlend * 0.8)
+                + _sleepBlend * 9.0
+                + Lerp(mouseTilt, cursorTilt, _cursorNearBlend)
+                + _typingSway * 2.4
+                + _idleLookDir * 6.5 * idleLookBlend
+                - 5.0 * yawnFactor;
+            StepSpring(ref _headTiltSpring, ref _headTiltVel, targetTilt, 115.0, 13.0, dt);
+
             UpdateHudBlends(dt);
             InvalidateVisual();
         }
@@ -1259,6 +1645,12 @@ namespace CatKeyboard.Visuals
         {
             base.OnRender(dc);
 
+            if (_dockSide != EdgeDockSide.None)
+            {
+                DrawEdgePeekingCat(dc);
+                return;
+            }
+
             double themeT = 0.0;
             CatVariant renderedCatVariant = _activeVariant;
             double catSlideX = 0.0;
@@ -1318,7 +1710,9 @@ namespace CatKeyboard.Visuals
             dc.Pop();
 
             // 3. Cozy Tilted Desk + Full-Key 6-Row ANSI Keyboard + Mousepad & Wireless Mouse
-            DrawDeskFullKeyboardAndMouse(dc, deskPalette);
+            if (_deskJolt > 0.01) dc.PushTransform(new TranslateTransform(0.0, _deskJolt * 1.4));
+            DrawDeskFullKeyboardAndMouse(dc, deskPalette, _isHandoverActive);
+            if (_deskJolt > 0.01) dc.Pop();
 
             // 4. Expressive Cat Paws
             dc.PushOpacity(Clamp(catOpacity, 0.0, 1.0));
@@ -1356,6 +1750,122 @@ namespace CatKeyboard.Visuals
             DrawBubbles(dc, deskPalette);
         }
 
+        private void DrawEdgePeekingCat(DrawingContext dc)
+        {
+            ThemePalette catPalette = ThemePalette.ForVariant(_activeVariant);
+            CatOutfit outfit = OutfitForVariant != null ? OutfitForVariant(_activeVariant) : new CatOutfit();
+            bool isDarkCoat = CatCatalog.IsDarkMood(_activeVariant);
+
+            if (_dockSide == EdgeDockSide.Right)
+            {
+                dc.PushTransform(new MatrixTransform(-1.0, 0.0, 0.0, 1.0, PeekLogicalWidth, 0.0));
+            }
+
+            dc.PushClip(new RectangleGeometry(new Rect(0.0, 0.0, PeekLogicalWidth, PeekLogicalHeight)));
+
+            double breath = Math.Sin(_breathPhase) * 1.4;
+            double pull = Clamp(_peekPullOffset, 0.0, 14.0);
+            double anchorX = 12.0 + _peekHoverBlend * 11.0 + pull;
+            double anchorY = 66.0 + breath * 0.7;
+
+            // Soft edge shadow
+            dc.DrawEllipse(
+                GetFrozenBrush(Color.FromArgb(46, 0, 0, 0)),
+                null,
+                new Point(anchorX * 0.55, 66.0),
+                18.0, 48.0);
+
+            // Side-peeking head (rotated so crown + ears + eyes peek cleanly into the screen)
+            double savedLeanX = _headLeanX;
+            double savedLeanY = _headLeanY;
+            double savedBounceY = _headBounceY;
+            double savedSquash = _bodySquash;
+            double savedTilt = _headTiltSpring;
+            double savedDrowsy = _drowsyBlend;
+            double savedYawn = _yawnTimer;
+            double savedBlep = _blepTimer;
+            double savedIdleLook = _idleLookTimer;
+            double savedFocus = _focusBlend;
+            double savedMouseMode = _mouseModeBlend;
+            double savedExcite = _excitement;
+            double savedPet = _petIntensity;
+            double savedCross = _crossEyeBlend;
+            double savedBell = _bellAngle;
+            _headLeanX = 0.0;
+            _headLeanY = 0.0;
+            _headBounceY = 0.0;
+            _bodySquash = 0.0;
+            _headTiltSpring = 0.0;
+            _drowsyBlend = 0.0;
+            _yawnTimer = 0.0;
+            _blepTimer = 0.0;
+            _idleLookTimer = 0.0;
+            _focusBlend = 0.0;
+            _mouseModeBlend = 0.0;
+            _excitement = 0.0;
+            _petIntensity = _isPeekHovered ? 0.20 : 0.0;
+            _crossEyeBlend = 0.0;
+            _bellAngle = 0.0;
+
+            double rotDeg = 86.0 - _peekHoverBlend * 7.0 + Math.Sin(_breathPhase * 0.9) * 1.4;
+            dc.PushTransform(new TranslateTransform(anchorX, anchorY));
+            dc.PushTransform(new RotateTransform(rotDeg));
+            dc.PushTransform(new ScaleTransform(0.56, 0.56));
+            dc.PushTransform(new TranslateTransform(-202.0, -176.0));
+            DrawIllustratedCat(dc, catPalette, _activeVariant, false, outfit, false);
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+
+            _headLeanX = savedLeanX;
+            _headLeanY = savedLeanY;
+            _headBounceY = savedBounceY;
+            _bodySquash = savedSquash;
+            _headTiltSpring = savedTilt;
+            _drowsyBlend = savedDrowsy;
+            _yawnTimer = savedYawn;
+            _blepTimer = savedBlep;
+            _idleLookTimer = savedIdleLook;
+            _focusBlend = savedFocus;
+            _mouseModeBlend = savedMouseMode;
+            _excitement = savedExcite;
+            _petIntensity = savedPet;
+            _crossEyeBlend = savedCross;
+            _bellAngle = savedBell;
+
+            // Two little paws gripping the screen edge
+            double pawX = 7.0 + _peekHoverBlend * 2.5 + pull * 0.45;
+            DrawEdgeGripPaw(dc, pawX, 23.0 + breath * 0.3, 76.0 - _peekHoverBlend * 6.0, catPalette, isDarkCoat);
+            DrawEdgeGripPaw(dc, pawX, 109.0 - breath * 0.3, 104.0 + _peekHoverBlend * 6.0, catPalette, isDarkCoat);
+
+            // Subtle hover sparkle hint
+            if (_peekHoverBlend > 0.15)
+            {
+                dc.PushOpacity(Clamp(_peekHoverBlend, 0.0, 1.0));
+                DrawFourPointStar(dc, new Point(anchorX + 34.0, 32.0), 3.6 + Math.Sin(_elapsed * 6.0) * 0.6, Color.FromRgb(255, 214, 102));
+                DrawFourPointStar(dc, new Point(anchorX + 38.0, 98.0), 2.8 + Math.Cos(_elapsed * 5.0) * 0.5, Color.FromRgb(255, 168, 196));
+                dc.Pop();
+            }
+
+            dc.Pop(); // clip
+            if (_dockSide == EdgeDockSide.Right)
+            {
+                dc.Pop(); // mirror
+            }
+        }
+
+        private void DrawEdgeGripPaw(DrawingContext dc, double cx, double cy, double angleDeg, ThemePalette p, bool isDarkCoat)
+        {
+            dc.PushTransform(new TranslateTransform(cx, cy));
+            dc.PushTransform(new ScaleTransform(0.62, 0.62));
+            dc.PushTransform(new RotateTransform(angleDeg));
+            DrawSinglePaw(dc, 0.0, 0.0, 0.0, p, isDarkCoat, false, 0.0);
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+        }
+
         private void DrawAmbientBadge(DrawingContext dc, CatVariant variant, double handoverBlend)
         {
             double nightAlpha = IsDayAmbient ? 0.0 : 1.0;
@@ -1390,7 +1900,7 @@ namespace CatKeyboard.Visuals
                 }
 
                 dc.DrawEllipse(
-                    new SolidColorBrush(Color.FromRgb(255, 214, 102)),
+                    GetFrozenBrush(Color.FromRgb(255, 214, 102)),
                     CreatePen(Color.FromRgb(220, 148, 42), 1.8),
                     center, 9.2, 9.2);
                 dc.Pop();
@@ -1408,7 +1918,7 @@ namespace CatKeyboard.Visuals
                 EllipseGeometry cut = new EllipseGeometry(new Point(center.X + 5.0, center.Y - 3.0), 9.6, 9.6);
                 CombinedGeometry crescent = new CombinedGeometry(GeometryCombineMode.Exclude, full, cut);
                 dc.DrawGeometry(
-                    new SolidColorBrush(Color.FromRgb(255, 224, 124)),
+                    GetFrozenBrush(Color.FromRgb(255, 224, 124)),
                     CreatePen(Color.FromRgb(206, 166, 68), 1.4),
                     crescent);
 
@@ -1435,46 +1945,56 @@ namespace CatKeyboard.Visuals
             return image;
         }
 
-        private void DrawIllustratedCat(DrawingContext dc, ThemePalette p, CatVariant variant, bool isWaving, CatOutfit outfit)
+        private void DrawIllustratedCat(DrawingContext dc, ThemePalette p, CatVariant variant, bool isWaving, CatOutfit outfit, bool showAwakeTail = true)
         {
             bool isDarkCoat = CatCatalog.IsDarkMood(variant);
             bool isChubby = (variant == CatVariant.Black || variant == CatVariant.Orange);
+
+            double yawnProgress = (_yawnTimer > 0.0) ? (1.0 - _yawnTimer / YawnDuration) : 0.0;
+            double yawnWave = (_yawnTimer > 0.0) ? Clamp(Math.Sin(yawnProgress * Math.PI) * 1.35, 0.0, 1.0) : 0.0;
+            double drowsyNod = Math.Sin(_breathPhase * 0.7) * 2.2 * _drowsyBlend;
 
             double breath = Math.Sin(_breathPhase) * (2.0 - _sleepBlend * 0.5);
             double sleepDipY = _sleepBlend * 11.0;
             double wakeT = 1.0 - _wakeBounce;
             double wakeWave = (_wakeBounce > 0.0) ? Math.Sin(wakeT * Math.PI) : 0.0;
             double wakePopY = -(wakeWave * wakeWave) * 3.2 * _wakeStrength;
-            double typingBounce = (_leftPawDown + _rightPawDown) * 1.3;
+            double focusDipY = _focusBlend * 2.4;
+            double yawnLiftY = -yawnWave * 4.5;
 
             double purrShiverX = (_petIntensity > 0.12) ? Math.Sin(_elapsed * 32.0) * _petIntensity * 0.75 : 0.0;
             double purrShiverY = (_petIntensity > 0.12) ? Math.Cos(_elapsed * 26.0) * _petIntensity * 0.45 : 0.0;
 
             double cx = 202.0 - _sleepBlend * 5.0 + _headLeanX + purrShiverX;
-            double cy = 176.0 + breath + sleepDipY + wakePopY + typingBounce + _headLeanY + purrShiverY;
+            double cy = 176.0 + breath + sleepDipY + wakePopY + _headBounceY + drowsyNod + focusDipY + yawnLiftY + _headLeanY + purrShiverY;
 
-            double cursorTilt = _cursorNearBlend * _cursorGazeX * 3.4
-                + (_cheekSquishRight - _cheekSquishLeft) * 6.5
-                + Math.Sin(_elapsed * 4.5) * _petIntensity * 2.8;
-            double mouseTilt = -(_mouseCurrX * _mouseModeBlend * 2.6);
-            double headTilt = Math.Sin(_elapsed * 0.9) + _sleepBlend * 9.0 + Lerp(mouseTilt, cursorTilt, _cursorNearBlend);
+            double headTilt = _headTiltSpring;
+            double squash = Clamp(_bodySquash - yawnWave * 0.035, -0.09, 0.09);
 
             LinearGradientBrush furBrush = new LinearGradientBrush(p.FurLight, p.FurBase, 90.0);
-            Brush leftEarBrush = new SolidColorBrush(p.EarOuter);
-            Brush rightEarBrush = new SolidColorBrush(p.EarOuterRight);
-            Brush innerEarBrush = new SolidColorBrush(p.InnerEar);
+            Brush leftEarBrush = GetFrozenBrush(p.EarOuter);
+            Brush rightEarBrush = GetFrozenBrush(p.EarOuterRight);
+            Brush innerEarBrush = GetFrozenBrush(p.InnerEar);
             Pen rimPen = isDarkCoat ? CreatePen(p.FurRim, 5.0) : null;
             Pen outlinePen = CreatePen(p.Outline, 3.1);
 
+            double tailAlpha = 1.0 - SmoothStep(0.08, 0.58, _sleepBlend);
+            if (showAwakeTail && tailAlpha > 0.02)
+            {
+                DrawAwakeTail(dc, cx, cy, p, variant, tailAlpha);
+            }
+
             dc.PushTransform(new RotateTransform(headTilt, cx, cy + 32.0));
+            dc.PushTransform(new ScaleTransform(1.0 + squash, 1.0 - squash, cx, cy + 54.0));
 
             double earOffsetX = isChubby ? 39.0 : 35.0;
             double earOffsetY = isChubby ? -25.0 : -28.0;
             double earHeightScale = (variant == CatVariant.White) ? 1.14 : (isChubby ? 0.92 : 1.02);
             double leftTickleAngle = -_earTickleLeft * (22.0 + Math.Sin(_elapsed * 34.0) * 5.5) - _petIntensity * 6.0;
             double rightTickleAngle = _earTickleRight * (22.0 + Math.Sin(_elapsed * 34.0) * 5.5) + _petIntensity * 6.0;
-            DrawBreedEar(dc, cx - earOffsetX, cy + earOffsetY, -19.0 + _leftEarAngle + leftTickleAngle, earHeightScale, leftEarBrush, innerEarBrush, rimPen, outlinePen, true);
-            DrawBreedEar(dc, cx + earOffsetX, cy + earOffsetY, 19.0 + _rightEarAngle + rightTickleAngle, earHeightScale, rightEarBrush, innerEarBrush, rimPen, outlinePen, false);
+            double baseEarSpread = 6.0 * _focusBlend + 12.0 * yawnWave + 8.0 * _sleepBlend;
+            DrawBreedEar(dc, cx - earOffsetX, cy + earOffsetY, -19.0 - baseEarSpread + _leftEarAngle + leftTickleAngle, earHeightScale, leftEarBrush, innerEarBrush, p.FurLight, rimPen, outlinePen, true);
+            DrawBreedEar(dc, cx + earOffsetX, cy + earOffsetY, 19.0 + baseEarSpread + _rightEarAngle + rightTickleAngle, earHeightScale, rightEarBrush, innerEarBrush, p.FurLight, rimPen, outlinePen, false);
 
             PathGeometry bodyGeo = BuildBreedSilhouette(cx, cy, isChubby);
             if (rimPen != null) dc.DrawGeometry(null, rimPen, bodyGeo);
@@ -1482,8 +2002,13 @@ namespace CatKeyboard.Visuals
 
             dc.PushClip(bodyGeo);
 
+            // Soft volumetric shading on crown & bottom-right cheek/shoulder
+            RadialGradientBrush crownGlow = new RadialGradientBrush(
+                Color.FromArgb(isDarkCoat ? (byte)42 : (byte)86, p.FurLight.R, p.FurLight.G, p.FurLight.B),
+                Color.FromArgb(0, p.FurLight.R, p.FurLight.G, p.FurLight.B));
+            dc.DrawEllipse(crownGlow, null, new Point(cx - 10.0, cy - 20.0), 40.0, 22.0);
             dc.DrawEllipse(
-                new SolidColorBrush(Color.FromArgb(80, p.FurShadow.R, p.FurShadow.G, p.FurShadow.B)),
+                GetFrozenBrush(Color.FromArgb(80, p.FurShadow.R, p.FurShadow.G, p.FurShadow.B)),
                 null,
                 new Point(cx + 28.0, cy + 28.0),
                 42.0, 26.0);
@@ -1493,44 +2018,51 @@ namespace CatKeyboard.Visuals
             {
                 RadialGradientBrush maskBrush = new RadialGradientBrush(p.MaskCenter, p.MaskEdge);
                 maskBrush.GradientStops.Clear();
-                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(242, 66, 44, 36), 0.0));
-                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(228, 78, 54, 44), 0.50));
-                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(125, 114, 82, 66), 0.78));
+                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(245, 66, 44, 36), 0.0));
+                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(232, 78, 54, 44), 0.48));
+                maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(138, 114, 82, 66), 0.76));
                 maskBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 146, 110, 88), 1.0));
-                dc.DrawEllipse(maskBrush, null, new Point(cx, cy + 2.0), 42.0, 28.5);
+                dc.DrawEllipse(maskBrush, null, new Point(cx, cy + 2.0), 43.0, 29.5);
 
                 RadialGradientBrush browBrush = new RadialGradientBrush(
-                    Color.FromArgb(120, 78, 54, 44),
+                    Color.FromArgb(128, 78, 54, 44),
                     Color.FromArgb(0, 118, 86, 68));
-                dc.DrawEllipse(browBrush, null, new Point(cx, cy - 16.0), 22.0, 15.0);
+                dc.DrawEllipse(browBrush, null, new Point(cx, cy - 16.0), 23.0, 15.0);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromArgb(75, 255, 250, 240)), null, new Point(cx, cy + 48.0), 28.0, 18.0);
             }
             else if (variant == CatVariant.Black)
             {
                 RadialGradientBrush sheen = new RadialGradientBrush(
-                    Color.FromArgb(85, 206, 218, 236),
-                    Color.FromArgb(0, 206, 218, 236));
-                dc.DrawEllipse(sheen, null, new Point(cx, cy - 16.0), 34.0, 18.0);
-                Brush cheekPillow = new SolidColorBrush(Color.FromArgb(65, 186, 198, 218));
-                dc.DrawEllipse(cheekPillow, null, new Point(cx - 24.0, cy + 16.0), 22.0, 15.0);
-                dc.DrawEllipse(cheekPillow, null, new Point(cx + 24.0, cy + 16.0), 22.0, 15.0);
+                    Color.FromArgb(95, 210, 222, 240),
+                    Color.FromArgb(0, 210, 222, 240));
+                dc.DrawEllipse(sheen, null, new Point(cx - 4.0, cy - 17.0), 36.0, 19.0);
+                Brush cheekPillow = GetFrozenBrush(Color.FromArgb(72, 190, 204, 224));
+                dc.DrawEllipse(cheekPillow, null, new Point(cx - 25.0, cy + 16.0), 23.0, 15.5);
+                dc.DrawEllipse(cheekPillow, null, new Point(cx + 25.0, cy + 16.0), 23.0, 15.5);
             }
             else if (variant == CatVariant.Orange)
             {
                 // Cream muzzle & chest bib
-                Brush creamBib = new SolidColorBrush(Color.FromRgb(255, 242, 218));
-                dc.DrawEllipse(creamBib, null, new Point(cx, cy + 16.0), 26.0, 16.0);
-                dc.DrawEllipse(creamBib, null, new Point(cx, cy + 48.0), 32.0, 24.0);
+                Brush creamBib = GetFrozenBrush(Color.FromRgb(255, 243, 220));
+                dc.DrawEllipse(creamBib, null, new Point(cx, cy + 16.5), 27.0, 16.5);
+                dc.DrawEllipse(creamBib, null, new Point(cx, cy + 49.0), 33.0, 24.0);
 
-                // Forehead tabby stripes
-                Pen stripePen = CreatePen(Color.FromArgb(205, 186, 94, 32), 4.0);
-                dc.DrawLine(stripePen, new Point(cx, cy - 34.0), new Point(cx, cy - 20.0));
-                dc.DrawLine(stripePen, new Point(cx - 11.0, cy - 31.0), new Point(cx - 7.5, cy - 19.0));
-                dc.DrawLine(stripePen, new Point(cx + 11.0, cy - 31.0), new Point(cx + 7.5, cy - 19.0));
+                // Curved M-tabby forehead stripes + cheek tabby flicks
+                Pen stripePen = CreatePen(Color.FromArgb(205, 184, 92, 30), 3.6);
+                DrawArcCurve(dc, stripePen, cx, cy - 35.0, cx, cy - 26.0, cx, cy - 18.0);
+                DrawArcCurve(dc, stripePen, cx - 12.0, cy - 32.0, cx - 9.0, cy - 24.0, cx - 7.5, cy - 17.5);
+                DrawArcCurve(dc, stripePen, cx + 12.0, cy - 32.0, cx + 9.0, cy - 24.0, cx + 7.5, cy - 17.5);
+
+                Pen cheekStripe = CreatePen(Color.FromArgb(175, 184, 92, 30), 2.8);
+                DrawArcCurve(dc, cheekStripe, cx - 64.0, cy + 6.0, cx - 53.0, cy + 8.0, cx - 44.0, cy + 12.0);
+                DrawArcCurve(dc, cheekStripe, cx - 62.0, cy + 15.0, cx - 52.0, cy + 16.0, cx - 43.0, cy + 19.0);
+                DrawArcCurve(dc, cheekStripe, cx + 64.0, cy + 6.0, cx + 53.0, cy + 8.0, cx + 44.0, cy + 12.0);
+                DrawArcCurve(dc, cheekStripe, cx + 62.0, cy + 15.0, cx + 52.0, cy + 16.0, cx + 43.0, cy + 19.0);
             }
             else if (variant == CatVariant.Tuxedo)
             {
                 // Crisp snow-white inverted-V tuxedo muzzle + dapper chest bib
-                Brush snow = new SolidColorBrush(Color.FromRgb(249, 250, 254));
+                Brush snow = GetFrozenBrush(Color.FromRgb(249, 250, 254));
                 PathGeometry tuxFace = new PathGeometry();
                 PathFigure tfx = new PathFigure(new Point(cx, cy - 2.0), new PathSegment[]
                 {
@@ -1543,21 +2075,44 @@ namespace CatKeyboard.Visuals
                 tuxFace.Figures.Add(tfx);
                 dc.DrawGeometry(snow, null, tuxFace);
 
-                // Subtle soft forehead sheen on sleek black fur
                 RadialGradientBrush gloss = new RadialGradientBrush(
-                    Color.FromArgb(55, 184, 198, 228),
-                    Color.FromArgb(0, 184, 198, 228));
-                dc.DrawEllipse(gloss, null, new Point(cx, cy - 22.0), 28.0, 13.0);
+                    Color.FromArgb(62, 188, 204, 236),
+                    Color.FromArgb(0, 188, 204, 236));
+                dc.DrawEllipse(gloss, null, new Point(cx - 4.0, cy - 22.0), 28.0, 13.0);
             }
             else if (variant == CatVariant.Calico)
             {
-                // Asymmetrical warm ginger patch (left brow/ear) & rich cocoa patch (right brow/cheek)
-                Brush gingerPatch = new SolidColorBrush(Color.FromRgb(234, 146, 72));
-                Brush cocoaPatch = new SolidColorBrush(Color.FromRgb(82, 56, 46));
-                dc.DrawEllipse(gingerPatch, null, new Point(cx - 34.0, cy - 22.0), 31.0, 24.0);
-                dc.DrawEllipse(cocoaPatch, null, new Point(cx + 38.0, cy - 16.0), 28.0, 22.0);
-                dc.DrawEllipse(gingerPatch, null, new Point(cx + 46.0, cy + 28.0), 19.0, 16.0);
-                dc.DrawEllipse(cocoaPatch, null, new Point(cx - 48.0, cy + 32.0), 17.0, 14.0);
+                // Organic multi-curve cloud patches framing brow, ears, and shoulders (keeping eye zone bright cream)
+                Brush gingerPatch = GetFrozenBrush(Color.FromRgb(234, 146, 72));
+                Brush cocoaPatch = GetFrozenBrush(Color.FromRgb(82, 56, 46));
+                PathGeometry gingerCloud = new PathGeometry();
+                gingerCloud.Figures.Add(new PathFigure(new Point(cx - 68.0, cy - 2.0), new PathSegment[]
+                {
+                    new BezierSegment(new Point(cx - 64.0, cy - 42.0), new Point(cx - 26.0, cy - 46.0), new Point(cx - 12.0, cy - 30.0), true),
+                    new BezierSegment(new Point(cx - 14.0, cy - 16.0), new Point(cx - 34.0, cy - 14.0), new Point(cx - 42.0, cy - 4.0), true),
+                    new QuadraticBezierSegment(new Point(cx - 56.0, cy + 6.0), new Point(cx - 68.0, cy - 2.0), true)
+                }, true));
+                dc.DrawGeometry(gingerPatch, null, gingerCloud);
+
+                PathGeometry cocoaCloud = new PathGeometry();
+                cocoaCloud.Figures.Add(new PathFigure(new Point(cx + 68.0, cy + 2.0), new PathSegment[]
+                {
+                    new BezierSegment(new Point(cx + 62.0, cy - 38.0), new Point(cx + 28.0, cy - 44.0), new Point(cx + 14.0, cy - 26.0), true),
+                    new BezierSegment(new Point(cx + 16.0, cy - 14.0), new Point(cx + 36.0, cy - 12.0), new Point(cx + 44.0, cy + 0.0), true),
+                    new QuadraticBezierSegment(new Point(cx + 58.0, cy + 10.0), new Point(cx + 68.0, cy + 2.0), true)
+                }, true));
+                dc.DrawGeometry(cocoaPatch, null, cocoaCloud);
+
+                dc.DrawEllipse(gingerPatch, null, new Point(cx + 50.0, cy + 32.0), 18.0, 15.0);
+                dc.DrawEllipse(cocoaPatch, null, new Point(cx - 50.0, cy + 36.0), 17.0, 14.0);
+            }
+
+            // Cute tiny crown fluff tuft (skipped when wearing MiniCrown so it sits cleanly)
+            if (outfit.Head != HeadwearKind.MiniCrown)
+            {
+                Pen crownTuftPen = CreatePen(p.Outline, 1.8);
+                DrawArcCurve(dc, crownTuftPen, cx - 5.5, cy - 35.0, cx - 2.0, cy - 41.0, cx + 0.5, cy - 35.5);
+                DrawArcCurve(dc, crownTuftPen, cx + 0.5, cy - 35.5, cx + 4.0, cy - 40.5, cx + 6.5, cy - 35.0);
             }
 
             // Cute tiny chest fur tuft highlight
@@ -1587,28 +2142,28 @@ namespace CatKeyboard.Visuals
             if (Math.Abs(_bellAngle) > 4.0 || _hoverZone == CatHoverZone.CollarBell)
             {
                 dc.DrawEllipse(
-                    new SolidColorBrush(Color.FromArgb(95, 255, 224, 110)),
+                    GetFrozenBrush(Color.FromArgb(95, 255, 224, 110)),
                     null,
                     new Point(cx, collarY + 5.5), 8.2, 8.2);
             }
-            dc.DrawEllipse(new SolidColorBrush(p.Charm), CreatePen(p.Outline, 1.7), new Point(cx, collarY + 5.5), 5.0, 5.0);
+            dc.DrawEllipse(GetFrozenBrush(p.Charm), CreatePen(p.Outline, 1.7), new Point(cx, collarY + 5.5), 5.0, 5.0);
             dc.DrawLine(CreatePen(p.Outline, 1.2), new Point(cx - 2.4, collarY + 6.4), new Point(cx + 2.4, collarY + 6.4));
-            dc.DrawEllipse(new SolidColorBrush(p.Outline), null, new Point(cx, collarY + 7.2), 1.1, 1.1);
+            dc.DrawEllipse(GetFrozenBrush(p.Outline), null, new Point(cx, collarY + 7.2), 1.1, 1.1);
             dc.Pop();
 
             // Rosy cheeks
             double leftBlushAlpha = Clamp((p.Blush.A / 255.0) + _excitement * 0.30 + _petIntensity * 0.34 + _cheekSquishLeft * 0.32, 0.0, 0.96);
             double rightBlushAlpha = Clamp((p.Blush.A / 255.0) + _excitement * 0.30 + _petIntensity * 0.34 + _cheekSquishRight * 0.32, 0.0, 0.96);
-            Brush leftBlush = new SolidColorBrush(Color.FromArgb((byte)(leftBlushAlpha * 255), p.Blush.R, p.Blush.G, p.Blush.B));
-            Brush rightBlush = new SolidColorBrush(Color.FromArgb((byte)(rightBlushAlpha * 255), p.Blush.R, p.Blush.G, p.Blush.B));
+            Brush leftBlush = GetFrozenBrush(Color.FromArgb((byte)(leftBlushAlpha * 255), p.Blush.R, p.Blush.G, p.Blush.B));
+            Brush rightBlush = GetFrozenBrush(Color.FromArgb((byte)(rightBlushAlpha * 255), p.Blush.R, p.Blush.G, p.Blush.B));
             dc.DrawEllipse(leftBlush, null, new Point(cx - 33.0, cy + 10.0), 9.5 + _petIntensity * 2.2 + _cheekSquishLeft * 2.5, 5.5 + _cheekSquishLeft * 1.4);
             dc.DrawEllipse(rightBlush, null, new Point(cx + 33.0, cy + 10.0), 9.5 + _petIntensity * 2.2 + _cheekSquishRight * 2.5, 5.5 + _cheekSquishRight * 1.4);
 
             // Eyes
-            DrawBreedEyes(dc, cx, cy - 2.0, p, variant, isChubby, isWaving);
+            DrawBreedEyes(dc, cx, cy - 2.0, p, variant, isChubby, isWaving, yawnWave);
 
-            // Nose + cute 'w' cat mouth
-            DrawMouth(dc, cx, cy + 11.0, p, isWaving);
+            // Nose + cute 'w' cat mouth / yawn / blep
+            DrawMouth(dc, cx, cy + 11.0, p, isWaving, yawnWave);
 
             // Whiskers
             Pen whiskerPen = CreatePen(p.Whisker, 1.6);
@@ -1629,6 +2184,42 @@ namespace CatKeyboard.Visuals
             if (outfit.Head == HeadwearKind.Headphones) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.Headphones);
             if (outfit.Head == HeadwearKind.MiniCrown) DrawAccessory(dc, cx, cy, p, isChubby, CatAccessoryKind.MiniCrown);
 
+            dc.Pop(); // scale
+            dc.Pop(); // rotate
+        }
+
+        private void DrawAwakeTail(DrawingContext dc, double cx, double cy, ThemePalette p, CatVariant variant, double alpha)
+        {
+            double amp = 1.0 + _excitement * 0.55 + _petIntensity * 0.35 - _drowsyBlend * 0.45;
+            double sway1 = Math.Sin(_tailPhase) * 5.8 * amp;
+            double sway2 = Math.Sin(_tailPhase - 0.85) * 9.5 * amp;
+
+            Point start = new Point(cx + 45.0, cy + 45.0);
+            Point c1 = new Point(cx + 68.0 + sway1 * 0.5, cy + 36.0);
+            Point c2 = new Point(cx + 71.0 + sway1, cy + 14.0);
+            Point tip = new Point(cx + 63.0 + sway2, cy - 7.0);
+
+            PathGeometry tailGeo = new PathGeometry();
+            tailGeo.Figures.Add(new PathFigure(start, new PathSegment[]
+            {
+                new BezierSegment(c1, c2, tip, true)
+            }, false));
+
+            dc.PushOpacity(Clamp(alpha, 0.0, 1.0));
+            dc.DrawGeometry(null, CreatePen(p.Outline, 15.0), tailGeo);
+            Color tailBody = (variant == CatVariant.Calico) ? Color.FromRgb(234, 146, 72) : p.FurBase;
+            dc.DrawGeometry(null, CreatePen(tailBody, 10.2), tailGeo);
+
+            if (variant == CatVariant.Orange)
+            {
+                Pen ringPen = CreatePen(Color.FromArgb(185, 184, 92, 30), 2.8);
+                dc.DrawLine(ringPen, new Point(cx + 63.0 + sway1 * 0.45, cy + 25.0), new Point(cx + 69.5 + sway1 * 0.55, cy + 22.0));
+                dc.DrawLine(ringPen, new Point(cx + 63.5 + sway1 * 0.75, cy + 12.0), new Point(cx + 70.0 + sway1 * 0.85, cy + 10.0));
+            }
+
+            Point tipStart = new Point(cx + 66.5 + (sway1 + sway2) * 0.48, cy + 2.0);
+            Point tipCtrl = new Point(cx + 65.5 + sway2 * 0.85, cy - 3.5);
+            DrawArcCurve(dc, CreatePen(p.PawTip, 9.2), tipStart.X, tipStart.Y, tipCtrl.X, tipCtrl.Y, tip.X, tip.Y);
             dc.Pop();
         }
 
@@ -1655,7 +2246,7 @@ namespace CatKeyboard.Visuals
                 double ex = isChubby ? 21.5 : 19.5;
                 double ey = cy - 2.0;
                 Pen framePen = CreatePen(Color.FromRgb(214, 166, 76), 2.1);
-                Brush lensBrush = new SolidColorBrush(Color.FromArgb(46, 218, 240, 255));
+                Brush lensBrush = GetFrozenBrush(Color.FromArgb(46, 218, 240, 255));
                 dc.DrawEllipse(lensBrush, framePen, new Point(cx - ex, ey), 13.0, 12.2);
                 dc.DrawEllipse(lensBrush, framePen, new Point(cx + ex, ey), 13.0, 12.2);
                 DrawArcCurve(dc, framePen, cx - ex + 12.5, ey - 1.0, cx, ey - 4.0, cx + ex - 12.5, ey - 1.0);
@@ -1667,7 +2258,7 @@ namespace CatKeyboard.Visuals
             else if (kind == CatAccessoryKind.BowTie)
             {
                 double by = cy + 45.5;
-                Brush bowBrush = new SolidColorBrush(Color.FromRgb(212, 92, 82));
+                Brush bowBrush = GetFrozenBrush(Color.FromRgb(212, 92, 82));
                 Pen bowPen = CreatePen(p.Outline, 1.8);
                 PathGeometry leftWing = new PathGeometry();
                 leftWing.Figures.Add(new PathFigure(new Point(cx - 2.0, by), new PathSegment[]
@@ -1683,7 +2274,7 @@ namespace CatKeyboard.Visuals
                 }, true));
                 dc.DrawGeometry(bowBrush, bowPen, leftWing);
                 dc.DrawGeometry(bowBrush, bowPen, rightWing);
-                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(236, 118, 102)), bowPen, new Point(cx, by), 4.5, 4.2);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(236, 118, 102)), bowPen, new Point(cx, by), 4.5, 4.2);
             }
             else if (kind == CatAccessoryKind.Headphones)
             {
@@ -1701,8 +2292,8 @@ namespace CatKeyboard.Visuals
                 dc.DrawGeometry(null, CreatePen(Color.FromRgb(56, 54, 62), 5.2), band);
                 dc.DrawGeometry(null, CreatePen(Color.FromRgb(204, 120, 92), 2.0), band);
 
-                Brush cupOuter = new SolidColorBrush(Color.FromRgb(56, 54, 62));
-                Brush cupAccent = new SolidColorBrush(Color.FromRgb(204, 120, 92));
+                Brush cupOuter = GetFrozenBrush(Color.FromRgb(56, 54, 62));
+                Brush cupAccent = GetFrozenBrush(Color.FromRgb(204, 120, 92));
                 Pen cupPen = CreatePen(p.Outline, 2.0);
                 dc.DrawRoundedRectangle(cupOuter, cupPen, new Rect(cx - rx - 8.0, cy - 12.0, 14.0, 26.0), 6.5, 6.5);
                 dc.DrawRoundedRectangle(cupOuter, cupPen, new Rect(cx + rx - 6.0, cy - 12.0, 14.0, 26.0), 6.5, 6.5);
@@ -1729,15 +2320,15 @@ namespace CatKeyboard.Visuals
                     Color.FromRgb(234, 174, 52),
                     90.0);
                 dc.DrawGeometry(gold, CreatePen(p.Outline, 2.0), crown);
-                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(218, 78, 92)), null, new Point(kx, ky + 1.0), 2.4, 2.4);
-                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(94, 184, 246)), null, new Point(kx - 8.0, ky + 1.5), 1.8, 1.8);
-                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(94, 184, 246)), null, new Point(kx + 8.0, ky + 1.5), 1.8, 1.8);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(218, 78, 92)), null, new Point(kx, ky + 1.0), 2.4, 2.4);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(94, 184, 246)), null, new Point(kx - 8.0, ky + 1.5), 1.8, 1.8);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(94, 184, 246)), null, new Point(kx + 8.0, ky + 1.5), 1.8, 1.8);
                 dc.Pop();
             }
         }
 
         private void DrawBreedEar(DrawingContext dc, double pivotX, double pivotY, double angle, double heightScale,
-            Brush outerBrush, Brush innerBrush, Pen rimPen, Pen outlinePen, bool isLeft)
+            Brush outerBrush, Brush innerBrush, Color fluffColor, Pen rimPen, Pen outlinePen, bool isLeft)
         {
             dc.PushTransform(new RotateTransform(angle, pivotX, pivotY + 12.0));
             double dir = isLeft ? -1.0 : 1.0;
@@ -1762,26 +2353,41 @@ namespace CatKeyboard.Visuals
             inner.Figures.Add(inf);
             dc.DrawGeometry(innerBrush, null, inner);
 
+            Pen fluffPen = CreatePen(Color.FromArgb(200, fluffColor.R, fluffColor.G, fluffColor.B), 1.6);
+            DrawArcCurve(dc, fluffPen, pivotX - 4.5 * dir, pivotY + 10.0, pivotX + 1.0 * dir, pivotY + 5.5, pivotX + 5.0 * dir, pivotY + 7.5);
+            DrawArcCurve(dc, fluffPen, pivotX - 3.0 * dir, pivotY + 6.0, pivotX + 1.5 * dir, pivotY + 2.0, pivotX + 4.5 * dir, pivotY + 3.8);
+
             dc.Pop();
         }
 
         private PathGeometry BuildBreedSilhouette(double cx, double cy, bool isChubby)
         {
-            double cheekW = isChubby ? 70.0 : 61.0;
-            double shoulderW = isChubby ? 70.0 : 63.0;
+            double cheekW = isChubby ? 71.0 : 62.0;
+            double shoulderW = isChubby ? 68.0 : 62.0;
+            double templeW = isChubby ? 58.0 : 52.0;
             double crownY = isChubby ? -36.0 : -38.0;
 
             PathGeometry geo = new PathGeometry();
             PathFigure fig = new PathFigure(new Point(cx - shoulderW, cy + 68.0), new PathSegment[]
             {
                 new BezierSegment(
+                    new Point(cx - shoulderW - 4.0, cy + 44.0),
                     new Point(cx - cheekW - 4.0, cy + 28.0),
-                    new Point(cx - cheekW, cy - 32.0),
+                    new Point(cx - cheekW, cy + 10.0),
+                    true),
+                new BezierSegment(
+                    new Point(cx - cheekW + 2.0, cy - 8.0),
+                    new Point(cx - templeW * 0.68, cy + crownY + 2.0),
                     new Point(cx, cy + crownY),
                     true),
                 new BezierSegment(
-                    new Point(cx + cheekW, cy - 32.0),
+                    new Point(cx + templeW * 0.68, cy + crownY + 2.0),
+                    new Point(cx + cheekW - 2.0, cy - 8.0),
+                    new Point(cx + cheekW, cy + 10.0),
+                    true),
+                new BezierSegment(
                     new Point(cx + cheekW + 4.0, cy + 28.0),
+                    new Point(cx + shoulderW + 4.0, cy + 44.0),
                     new Point(cx + shoulderW, cy + 68.0),
                     true),
                 new LineSegment(new Point(cx - shoulderW, cy + 68.0), true)
@@ -1790,14 +2396,15 @@ namespace CatKeyboard.Visuals
             return geo;
         }
 
-        private void DrawBreedEyes(DrawingContext dc, double cx, double cy, ThemePalette p, CatVariant variant, bool isChubby, bool isWaving)
+        private void DrawBreedEyes(DrawingContext dc, double cx, double cy, ThemePalette p, CatVariant variant, bool isChubby, bool isWaving, double yawnWave)
         {
             double eyeOffsetX = isChubby ? 21.5 : 19.5;
             double mouseLookX = -_mouseCurrX * _mouseModeBlend * 2.8;
             double mouseLookY = -_mouseCurrY * _mouseModeBlend * 1.6;
+            double idleLookBlend = (_idleLookTimer > 0.0) ? Math.Sin(Clamp(_idleLookTimer / 1.8, 0.0, 1.0) * Math.PI) : 0.0;
             double cursorLookX = _cursorGazeX * 3.4;
             double cursorLookY = _cursorGazeY * 2.3;
-            double lookX = Lerp(mouseLookX, cursorLookX, _cursorNearBlend);
+            double lookX = Lerp(mouseLookX, cursorLookX, _cursorNearBlend) + _idleLookDir * idleLookBlend * 3.2 * (1.0 - _cursorNearBlend);
             double lookY = Lerp(mouseLookY, cursorLookY, _cursorNearBlend);
 
             bool boopScrunch = _noseBoopTimer > 0.22;
@@ -1828,6 +2435,13 @@ namespace CatKeyboard.Visuals
                 return;
             }
 
+            if (yawnWave > 0.25)
+            {
+                DrawArcCurve(dc, eyeArcPen, cx - eyeOffsetX - 6.8, cy + 2.5, cx - eyeOffsetX, cy - 3.5, cx - eyeOffsetX + 6.8, cy + 2.5);
+                DrawArcCurve(dc, eyeArcPen, cx + eyeOffsetX - 6.8, cy + 2.5, cx + eyeOffsetX, cy - 3.5, cx + eyeOffsetX + 6.8, cy + 2.5);
+                return;
+            }
+
             if (happyArc)
             {
                 DrawArcCurve(dc, eyeArcPen, cx - eyeOffsetX - 7, cy + 4, cx - eyeOffsetX, cy - 5, cx - eyeOffsetX + 7, cy + 4);
@@ -1842,12 +2456,24 @@ namespace CatKeyboard.Visuals
                 return;
             }
 
-            LinearGradientBrush irisBrush = new LinearGradientBrush(p.EyeTop, p.EyeBottom, 90.0);
-            Brush pupilBrush = new SolidColorBrush(p.EyePupil);
+            LinearGradientBrush irisBrush = new LinearGradientBrush();
+            irisBrush.StartPoint = new Point(0.5, 0.0);
+            irisBrush.EndPoint = new Point(0.5, 1.0);
+            irisBrush.GradientStops.Add(new GradientStop(p.EyeTop, 0.0));
+            irisBrush.GradientStops.Add(new GradientStop(ThemePalette.LerpColor(p.EyeTop, p.EyeBottom, 0.55), 0.55));
+            irisBrush.GradientStops.Add(new GradientStop(p.EyeBottom, 1.0));
+            Brush pupilBrush = GetFrozenBrush(p.EyePupil);
             Pen eyeRim = CreatePen(p.Outline, 1.8);
+            Pen lashPen = CreatePen(p.Outline, 2.2);
+            Brush lowerGlow = GetFrozenBrush(Color.FromArgb(95, p.EyeBottom.R, p.EyeBottom.G, p.EyeBottom.B));
 
-            double rx = isChubby ? 8.2 : 7.6;
-            double ry = isChubby ? 8.4 : 7.5;
+            Color lidFill = p.FurBase;
+            if (variant == CatVariant.White) lidFill = Color.FromRgb(74, 52, 44);
+            else if (variant == CatVariant.Tuxedo) lidFill = Color.FromRgb(44, 48, 60);
+            double drowsyCover = Clamp(_drowsyBlend * 0.54, 0.0, 0.58);
+
+            double rx = isChubby ? 8.3 : 7.7;
+            double ry = isChubby ? 8.5 : 7.6;
 
             dc.PushTransform(new ScaleTransform(1.0, 1.0 - closure * 0.92, cx, cy + 1));
             for (int side = -1; side <= 1; side += 2)
@@ -1857,38 +2483,66 @@ namespace CatKeyboard.Visuals
 
                 double pupilShiftX = lookX * 0.55 - side * _crossEyeBlend * 3.1;
                 double pupilShiftY = lookY * 0.45 + _crossEyeBlend * 1.4;
+                double pupilRx = 3.6 + _petIntensity * 0.55 + _focusBlend * 0.35;
+                double pupilRy = 5.2 + _petIntensity * 0.45 + _focusBlend * 0.35;
 
                 dc.DrawEllipse(irisBrush, eyeRim, new Point(ex, ey), rx, ry);
-                dc.DrawEllipse(pupilBrush, null, new Point(ex + pupilShiftX, ey + pupilShiftY), 3.6 + _petIntensity * 0.6, 5.2 + _petIntensity * 0.5);
-                dc.DrawEllipse(Brushes.White, null, new Point(ex - 2.4, ey - 2.7), 2.5, 2.5);
-                dc.DrawEllipse(Brushes.White, null, new Point(ex + 2.4, ey + 2.5), 1.2, 1.2);
+                dc.DrawEllipse(lowerGlow, null, new Point(ex, ey + ry * 0.36), rx * 0.68, ry * 0.32);
+                dc.DrawEllipse(pupilBrush, null, new Point(ex + pupilShiftX, ey + pupilShiftY), pupilRx, pupilRy);
+                dc.DrawEllipse(Brushes.White, null, new Point(ex - 2.4, ey - 2.7), 2.6, 2.6);
+                dc.DrawEllipse(Brushes.White, null, new Point(ex + 2.4, ey + 2.5), 1.3, 1.3);
 
-                double sparkleLevel = Math.Max(_excitement, _petIntensity * 0.9);
+                double sparkleLevel = Math.Max(_excitement, Math.Max(_petIntensity * 0.9, _focusBlend * 0.75));
                 if (sparkleLevel > 0.25)
                 {
                     DrawFourPointStar(dc, new Point(ex + 2.4, ey - 3.0), 2.6 * sparkleLevel, Colors.White);
+                }
+
+                // Soft upper eyelid arc + tiny outer flick
+                DrawArcCurve(dc, lashPen,
+                    ex - rx - 0.5, ey - 1.5,
+                    ex, ey - ry - 1.4,
+                    ex + rx + (side > 0 ? 1.8 : 0.5), ey - 1.5);
+
+                // Drowsy descending eyelid
+                if (drowsyCover > 0.04)
+                {
+                    double lidBottomY = (ey - ry) + (ry * 2.0) * drowsyCover;
+                    dc.PushClip(new EllipseGeometry(new Point(ex, ey), rx + 0.5, ry + 0.5));
+                    dc.DrawRectangle(GetFrozenBrush(lidFill), null,
+                        new Rect(ex - rx - 2.0, ey - ry - 2.0, (rx + 2.0) * 2.0, lidBottomY - (ey - ry - 2.0)));
+                    dc.DrawLine(CreatePen(p.Outline, 2.0), new Point(ex - rx - 1.0, lidBottomY), new Point(ex + rx + 1.0, lidBottomY));
+                    dc.Pop();
                 }
             }
             dc.Pop();
         }
 
-        private void DrawMouth(DrawingContext dc, double cx, double cy, ThemePalette p, bool isWaving)
+        private void DrawMouth(DrawingContext dc, double cx, double cy, ThemePalette p, bool isWaving, double yawnWave)
         {
             double nosePop = Math.Sin(_noseBoopTimer * Math.PI) * 1.4;
             PathGeometry nose = new PathGeometry();
             PathFigure nf = new PathFigure(new Point(cx - 3.2 - nosePop * 0.4, cy - 5.0 - nosePop), new PathSegment[]
             {
-                new LineSegment(new Point(cx + 3.2 + nosePop * 0.4, cy - 5.0 - nosePop), true),
-                new LineSegment(new Point(cx, cy - 1.8 - nosePop * 0.4), true)
+                new QuadraticBezierSegment(new Point(cx, cy - 5.6 - nosePop), new Point(cx + 3.2 + nosePop * 0.4, cy - 5.0 - nosePop), true),
+                new LineSegment(new Point(cx, cy - 1.6 - nosePop * 0.4), true)
             }, true);
             nose.Figures.Add(nf);
-            dc.DrawGeometry(new SolidColorBrush(p.Nose), null, nose);
+            dc.DrawGeometry(GetFrozenBrush(p.Nose), null, nose);
+            dc.DrawEllipse(GetFrozenBrush(Color.FromArgb(170, 255, 255, 255)), null, new Point(cx - 1.2, cy - 4.3 - nosePop), 0.9, 0.65);
 
             Pen mouthPen = CreatePen(p.Mouth, 2.2);
 
-            if (_noseBoopTimer > 0.20 || _hoverZone == CatHoverZone.Nose)
+            if (yawnWave > 0.12)
             {
-                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(255, 138, 162)), mouthPen, new Point(cx, cy + 4.2), 3.6, 4.2);
+                double yr = 4.0 + yawnWave * 4.4;
+                double xr = 3.2 + yawnWave * 2.4;
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(228, 108, 134)), mouthPen, new Point(cx, cy + 4.5), xr, yr);
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(255, 162, 182)), null, new Point(cx, cy + 5.6 + yawnWave * 1.2), xr * 0.65, yr * 0.42);
+            }
+            else if (_noseBoopTimer > 0.20 || _hoverZone == CatHoverZone.Nose)
+            {
+                dc.DrawEllipse(GetFrozenBrush(Color.FromRgb(255, 138, 162)), mouthPen, new Point(cx, cy + 4.2), 3.6, 4.2);
             }
             else if ((_excitement > 0.6 || isWaving || _petIntensity > 0.42) && _sleepBlend < 0.3)
             {
@@ -1898,22 +2552,33 @@ namespace CatKeyboard.Visuals
                     new QuadraticBezierSegment(new Point(cx, cy + 11.5), new Point(cx + 5.8, cy + 0.5), true)
                 }, true);
                 openMouth.Figures.Add(mf);
-                dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(255, 138, 162)), mouthPen, openMouth);
+                dc.DrawGeometry(GetFrozenBrush(Color.FromRgb(255, 138, 162)), mouthPen, openMouth);
             }
             else
             {
                 DrawArcCurve(dc, mouthPen, cx - 8.0, cy + 0.5, cx - 4.0, cy + 5.8, cx, cy + 0.5);
                 DrawArcCurve(dc, mouthPen, cx, cy + 0.5, cx + 4.0, cy + 5.8, cx + 8.0, cy + 0.5);
+
+                if (_blepTimer > 0.05 && _sleepBlend < 0.25)
+                {
+                    double blepT = Math.Sin(Clamp(_blepTimer / 1.6, 0.0, 1.0) * Math.PI);
+                    double blepScale = Clamp(blepT * 1.6, 0.0, 1.0);
+                    double tongueH = 4.6 * blepScale;
+                    if (tongueH > 0.4)
+                    {
+                        PathGeometry blep = new PathGeometry();
+                        blep.Figures.Add(new PathFigure(new Point(cx - 2.6, cy + 2.8), new PathSegment[]
+                        {
+                            new QuadraticBezierSegment(new Point(cx, cy + 2.8 + tongueH * 1.6), new Point(cx + 2.6, cy + 2.8), true)
+                        }, true));
+                        dc.DrawGeometry(GetFrozenBrush(Color.FromRgb(255, 146, 174)), CreatePen(p.Mouth, 1.3), blep);
+                    }
+                }
             }
         }
 
-        private void DrawDeskFullKeyboardAndMouse(DrawingContext dc, ThemePalette p)
+        private static PathGeometry CreateDeskTopGeometry()
         {
-            RadialGradientBrush deskShadow = new RadialGradientBrush(
-                Color.FromArgb(68, 16, 16, 26),
-                Color.FromArgb(0, 16, 16, 26));
-            dc.DrawEllipse(deskShadow, null, new Point(204.0, 332.0), 184.0, 14.0);
-
             PathGeometry deskTop = new PathGeometry();
             PathFigure dtf = new PathFigure(new Point(18.0, 238.0), new PathSegment[]
             {
@@ -1927,7 +2592,12 @@ namespace CatKeyboard.Visuals
                 new QuadraticBezierSegment(new Point(8.0, 239.0), new Point(18.0, 238.0), true)
             }, true);
             deskTop.Figures.Add(dtf);
+            deskTop.Freeze();
+            return deskTop;
+        }
 
+        private static PathGeometry CreateDeskBevelGeometry()
+        {
             PathGeometry deskBevel = new PathGeometry();
             PathFigure dbf = new PathFigure(new Point(16.0, 320.0), new PathSegment[]
             {
@@ -1938,30 +2608,69 @@ namespace CatKeyboard.Visuals
                 new QuadraticBezierSegment(new Point(20.0, 337.0), new Point(18.0, 331.0), true)
             }, true);
             deskBevel.Figures.Add(dbf);
+            deskBevel.Freeze();
+            return deskBevel;
+        }
+
+        private void EnsureStaticDeskKbCache(ThemePalette p)
+        {
+            double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if (dpi <= 0.0) dpi = 1.0;
+
+            if (_cachedStaticDeskKb != null &&
+                _cachedKbVariant == _activeVariant &&
+                _cachedKbTheme == KeyboardTheme &&
+                _cachedCompactLegends == UseCompactLegends &&
+                Math.Abs(_cachedKbDpi - dpi) < 0.001)
+            {
+                return;
+            }
+
+            DrawingGroup group = new DrawingGroup();
+            using (DrawingContext sdc = group.Open())
+            {
+                DrawDeskStaticBase(sdc, p, dpi);
+            }
+            group.Freeze();
+
+            _cachedStaticDeskKb = group;
+            _cachedKbVariant = _activeVariant;
+            _cachedKbTheme = KeyboardTheme;
+            _cachedCompactLegends = UseCompactLegends;
+            _cachedKbDpi = dpi;
+        }
+
+        private void DrawDeskStaticBase(DrawingContext dc, ThemePalette p, double pixelsPerDip)
+        {
+            RadialGradientBrush deskShadow = new RadialGradientBrush(
+                Color.FromArgb(68, 16, 16, 26),
+                Color.FromArgb(0, 16, 16, 26));
+            deskShadow.Freeze();
+            dc.DrawEllipse(deskShadow, null, new Point(204.0, 332.0), 184.0, 14.0);
 
             Pen deskPen = CreatePen(p.DeskOutline, 2.6);
-            dc.DrawGeometry(new SolidColorBrush(p.DeskFront), deskPen, deskBevel);
-            dc.DrawGeometry(new LinearGradientBrush(p.DeskTopLight, p.DeskTopDark, 90.0), deskPen, deskTop);
+            LinearGradientBrush deskTopBrush = new LinearGradientBrush(p.DeskTopLight, p.DeskTopDark, 90.0);
+            deskTopBrush.Freeze();
+            dc.DrawGeometry(GetFrozenBrush(p.DeskFront), deskPen, DeskBevelGeometry);
+            dc.DrawGeometry(deskTopBrush, deskPen, DeskTopGeometry);
 
-            dc.PushTransform(new RotateTransform(-2.3, 205.0, 276.0));
+            RotateTransform deskRot = new RotateTransform(-2.3, 205.0, 276.0);
+            deskRot.Freeze();
+            dc.PushTransform(deskRot);
 
             Rect padRect = new Rect(26.0, 236.0, 86.0, 78.0);
             dc.DrawRoundedRectangle(
-                new SolidColorBrush(p.MousePad),
+                GetFrozenBrush(p.MousePad),
                 CreatePen(Color.FromArgb(145, p.DeskOutline.R, p.DeskOutline.G, p.DeskOutline.B), 1.6),
                 padRect, 12.0, 12.0);
 
-            double mx = 69.0 - _mouseCurrX * 15.0;
-            double my = 275.0 - _mouseCurrY * 13.0 + _mouseClickPress * 1.8;
-            DrawMouse(dc, mx, my, p);
-
             Rect kbRect = new Rect(KbX, KbY, KbW, KbH);
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(35, 0, 0, 0)), null,
+            dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(35, 0, 0, 0)), null,
                 new Rect(KbX + 1.5, KbY + 2.5, KbW, KbH), 7.5, 7.5);
-            dc.DrawRoundedRectangle(new SolidColorBrush(p.KeyboardBody), CreatePen(p.DeskOutline, 2.0), kbRect, 7.5, 7.5);
+            dc.DrawRoundedRectangle(GetFrozenBrush(p.KeyboardBody), CreatePen(p.DeskOutline, 2.0), kbRect, 7.5, 7.5);
 
             Rect trayRect = new Rect(KbX + 4.5, KbY + 4.5, KbW - 9.0, KbH - 9.0);
-            dc.DrawRoundedRectangle(new SolidColorBrush(p.KeyboardTray), null, trayRect, 4.0, 4.0);
+            dc.DrawRoundedRectangle(GetFrozenBrush(p.KeyboardTray), null, trayRect, 4.0, 4.0);
 
             double innerW = KbW - KbPadX * 2.0;
             double innerH = KbH - KbPadY * 2.0;
@@ -1981,7 +2690,137 @@ namespace CatKeyboard.Visuals
                 double kw = Math.Max(4.0, k.Width * unitW - gapX);
                 double kh = Math.Max(4.0, rowH - gapY);
                 double kx = KbX + KbPadX + mirroredUnitX * unitW + gapX * 0.5;
-                double ky = KbY + KbPadY + mirroredRow * rowH + gapY * 0.5 + k.Glow * 1.1;
+                double ky = KbY + KbPadY + mirroredRow * rowH + gapY * 0.5;
+
+                bool isModifierStyle = (k.Y == 0 || (k.Width >= 1.2 && k.VkCode != 0x20));
+                Color baseCap = isModifierStyle ? p.KeyCapMod : p.KeyCap;
+                dc.DrawRoundedRectangle(GetFrozenBrush(baseCap), capBorder, new Rect(kx, ky, kw, kh), 2.2, 2.2);
+
+                if (!string.IsNullOrEmpty(k.Label) && !UseCompactLegends)
+                {
+                    double fs = (k.Label.Length == 1) ? 6.4 : (k.Label.Length == 2 ? 5.4 : 4.7);
+                    FormattedText ft = CreateFormattedTextWithDpi(k.Label, LegendTypeface, fs, p.KeyCapLegend, pixelsPerDip);
+                    dc.DrawText(ft, new Point(kx + (kw - ft.Width) * 0.5, ky + (kh - ft.Height) * 0.5 - 0.3));
+                }
+            }
+
+            dc.Pop();
+        }
+
+        private void DrawDeskFullKeyboardAndMouse(DrawingContext dc, ThemePalette p, bool isHandover)
+        {
+            if (!isHandover)
+            {
+                EnsureStaticDeskKbCache(p);
+                dc.DrawDrawing(_cachedStaticDeskKb);
+
+                dc.PushTransform(new RotateTransform(-2.3, 205.0, 276.0));
+                double mx = 69.0 - _mouseCurrX * 15.0;
+                double my = 275.0 - _mouseCurrY * 13.0 + _mouseClickPress * 1.8;
+                DrawMouse(dc, mx, my, p);
+
+                if (_keyboard.HasActiveGlow)
+                {
+                    double innerW = KbW - KbPadX * 2.0;
+                    double innerH = KbH - KbPadY * 2.0;
+                    double unitW = innerW / FullKeyboardModel.TotalUnitsX;
+                    double rowH = innerH / FullKeyboardModel.RowCount;
+                    double gapX = 1.6;
+                    double gapY = 1.8;
+
+                    Pen capBorder = CreatePen(Color.FromArgb(120, p.DeskOutline.R, p.DeskOutline.G, p.DeskOutline.B), 0.85);
+                    IList<KeyCapSpec> keys = _keyboard.Keys;
+                    for (int i = 0; i < keys.Count; i++)
+                    {
+                        KeyCapSpec k = keys[i];
+                        if (k.Glow <= 0.005) continue;
+
+                        double mirroredUnitX = FullKeyboardModel.TotalUnitsX - (k.X + k.Width);
+                        double mirroredRow = (FullKeyboardModel.RowCount - 1) - k.Y;
+
+                        double kw = Math.Max(4.0, k.Width * unitW - gapX);
+                        double kh = Math.Max(4.0, rowH - gapY);
+                        double kx = KbX + KbPadX + mirroredUnitX * unitW + gapX * 0.5;
+                        double ky = KbY + KbPadY + mirroredRow * rowH + gapY * 0.5 + k.Glow * 1.1;
+
+                        bool isModifierStyle = (k.Y == 0 || (k.Width >= 1.2 && k.VkCode != 0x20));
+                        Color baseCap = isModifierStyle ? p.KeyCapMod : p.KeyCap;
+                        Color fillCol = ThemePalette.LerpColor(baseCap, p.KeyCapLit, k.Glow);
+                        Rect kr = new Rect(kx, ky, kw, kh);
+
+                        if (k.Glow > 0.05)
+                        {
+                            Rect halo = new Rect(kx - 1.2, ky - 1.0, kw + 2.4, kh + 2.2);
+                            dc.DrawRoundedRectangle(
+                                GetFrozenBrush(Color.FromArgb((byte)(k.Glow * 145), p.KeyCapLit.R, p.KeyCapLit.G, p.KeyCapLit.B)),
+                                null, halo, 3.0, 3.0);
+                        }
+
+                        dc.DrawRoundedRectangle(GetFrozenBrush(fillCol), capBorder, kr, 2.2, 2.2);
+
+                        if (!string.IsNullOrEmpty(k.Label) && (!UseCompactLegends || k.Glow > 0.25))
+                        {
+                            double fs = (k.Label.Length == 1) ? 6.4 : (k.Label.Length == 2 ? 5.4 : 4.7);
+                            if (UseCompactLegends) fs = Math.Min(8.0, fs + 1.2);
+                            Color txtCol = ThemePalette.LerpColor(p.KeyCapLegend, p.KeyCapLitText, k.Glow);
+                            FormattedText ft = CreateFormattedText(k.Label, LegendTypeface, fs, txtCol);
+                            dc.DrawText(ft, new Point(kx + (kw - ft.Width) * 0.5, ky + (kh - ft.Height) * 0.5 - 0.3));
+                        }
+                    }
+                }
+
+                dc.Pop();
+                return;
+            }
+
+            RadialGradientBrush deskShadow = new RadialGradientBrush(
+                Color.FromArgb(68, 16, 16, 26),
+                Color.FromArgb(0, 16, 16, 26));
+            dc.DrawEllipse(deskShadow, null, new Point(204.0, 332.0), 184.0, 14.0);
+
+            Pen deskPen = CreatePen(p.DeskOutline, 2.6);
+            dc.DrawGeometry(GetFrozenBrush(p.DeskFront), deskPen, DeskBevelGeometry);
+            dc.DrawGeometry(new LinearGradientBrush(p.DeskTopLight, p.DeskTopDark, 90.0), deskPen, DeskTopGeometry);
+
+            dc.PushTransform(new RotateTransform(-2.3, 205.0, 276.0));
+
+            Rect padRect = new Rect(26.0, 236.0, 86.0, 78.0);
+            dc.DrawRoundedRectangle(
+                GetFrozenBrush(p.MousePad),
+                CreatePen(Color.FromArgb(145, p.DeskOutline.R, p.DeskOutline.G, p.DeskOutline.B), 1.6),
+                padRect, 12.0, 12.0);
+
+            double hmx = 69.0 - _mouseCurrX * 15.0;
+            double hmy = 275.0 - _mouseCurrY * 13.0 + _mouseClickPress * 1.8;
+            DrawMouse(dc, hmx, hmy, p);
+
+            Rect kbRect = new Rect(KbX, KbY, KbW, KbH);
+            dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(35, 0, 0, 0)), null,
+                new Rect(KbX + 1.5, KbY + 2.5, KbW, KbH), 7.5, 7.5);
+            dc.DrawRoundedRectangle(GetFrozenBrush(p.KeyboardBody), CreatePen(p.DeskOutline, 2.0), kbRect, 7.5, 7.5);
+
+            Rect trayRect = new Rect(KbX + 4.5, KbY + 4.5, KbW - 9.0, KbH - 9.0);
+            dc.DrawRoundedRectangle(GetFrozenBrush(p.KeyboardTray), null, trayRect, 4.0, 4.0);
+
+            double hInnerW = KbW - KbPadX * 2.0;
+            double hInnerH = KbH - KbPadY * 2.0;
+            double hUnitW = hInnerW / FullKeyboardModel.TotalUnitsX;
+            double hRowH = hInnerH / FullKeyboardModel.RowCount;
+            double hGapX = 1.6;
+            double hGapY = 1.8;
+
+            Pen hCapBorder = CreatePen(Color.FromArgb(120, p.DeskOutline.R, p.DeskOutline.G, p.DeskOutline.B), 0.85);
+            IList<KeyCapSpec> hKeys = _keyboard.Keys;
+            for (int i = 0; i < hKeys.Count; i++)
+            {
+                KeyCapSpec k = hKeys[i];
+                double mirroredUnitX = FullKeyboardModel.TotalUnitsX - (k.X + k.Width);
+                double mirroredRow = (FullKeyboardModel.RowCount - 1) - k.Y;
+
+                double kw = Math.Max(4.0, k.Width * hUnitW - hGapX);
+                double kh = Math.Max(4.0, hRowH - hGapY);
+                double kx = KbX + KbPadX + mirroredUnitX * hUnitW + hGapX * 0.5;
+                double ky = KbY + KbPadY + mirroredRow * hRowH + hGapY * 0.5 + k.Glow * 1.1;
 
                 bool isModifierStyle = (k.Y == 0 || (k.Width >= 1.2 && k.VkCode != 0x20));
                 Color baseCap = isModifierStyle ? p.KeyCapMod : p.KeyCap;
@@ -1992,11 +2831,11 @@ namespace CatKeyboard.Visuals
                 {
                     Rect halo = new Rect(kx - 1.2, ky - 1.0, kw + 2.4, kh + 2.2);
                     dc.DrawRoundedRectangle(
-                        new SolidColorBrush(Color.FromArgb((byte)(k.Glow * 145), p.KeyCapLit.R, p.KeyCapLit.G, p.KeyCapLit.B)),
+                        GetFrozenBrush(Color.FromArgb((byte)(k.Glow * 145), p.KeyCapLit.R, p.KeyCapLit.G, p.KeyCapLit.B)),
                         null, halo, 3.0, 3.0);
                 }
 
-                dc.DrawRoundedRectangle(new SolidColorBrush(fillCol), capBorder, kr, 2.2, 2.2);
+                dc.DrawRoundedRectangle(GetFrozenBrush(fillCol), hCapBorder, kr, 2.2, 2.2);
 
                 if (!string.IsNullOrEmpty(k.Label) && (!UseCompactLegends || k.Glow > 0.25))
                 {
@@ -2016,26 +2855,26 @@ namespace CatKeyboard.Visuals
             Pen outline = CreatePen(p.DeskOutline, 2.0);
             Rect body = new Rect(mx - 15.0, my - 20.0, 30.0, 40.0);
 
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(40, 0, 0, 0)), null,
+            dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(40, 0, 0, 0)), null,
                 new Rect(body.X + 1.5, body.Y + 2.5, body.Width, body.Height), 14.0, 14.0);
-            dc.DrawRoundedRectangle(new SolidColorBrush(p.MouseBody), outline, body, 14.0, 14.0);
+            dc.DrawRoundedRectangle(GetFrozenBrush(p.MouseBody), outline, body, 14.0, 14.0);
 
             if (_mouseLeftGlow > 0.02)
             {
                 dc.PushOpacity(_mouseLeftGlow * 0.88);
-                dc.DrawRoundedRectangle(new SolidColorBrush(p.MouseLit), null, new Rect(mx + 0.5, my + 1.5, 13.0, 17.0), 8.0, 8.0);
+                dc.DrawRoundedRectangle(GetFrozenBrush(p.MouseLit), null, new Rect(mx + 0.5, my + 1.5, 13.0, 17.0), 8.0, 8.0);
                 dc.Pop();
             }
             if (_mouseRightGlow > 0.02)
             {
                 dc.PushOpacity(_mouseRightGlow * 0.88);
-                dc.DrawRoundedRectangle(new SolidColorBrush(p.MouseLit), null, new Rect(mx - 13.5, my + 1.5, 13.0, 17.0), 8.0, 8.0);
+                dc.DrawRoundedRectangle(GetFrozenBrush(p.MouseLit), null, new Rect(mx - 13.5, my + 1.5, 13.0, 17.0), 8.0, 8.0);
                 dc.Pop();
             }
             if (_mouseSideGlow > 0.02)
             {
                 dc.PushOpacity(_mouseSideGlow);
-                dc.DrawRoundedRectangle(new SolidColorBrush(p.MouseLit), null, new Rect(mx + 13.0, my - 5.0, 3.5, 11.0), 1.5, 1.5);
+                dc.DrawRoundedRectangle(GetFrozenBrush(p.MouseLit), null, new Rect(mx + 13.0, my - 5.0, 3.5, 11.0), 1.5, 1.5);
                 dc.Pop();
             }
 
@@ -2045,7 +2884,7 @@ namespace CatKeyboard.Visuals
 
             Color wheelCol = ThemePalette.LerpColor(p.DeskOutline, p.MouseWheel, _mouseWheelGlow);
             dc.DrawRoundedRectangle(
-                new SolidColorBrush(wheelCol),
+                GetFrozenBrush(wheelCol),
                 null,
                 new Rect(mx - 2.3, my + 5.5 - _mouseWheelNudge, 4.6, 8.5),
                 2.2, 2.2);
@@ -2056,11 +2895,11 @@ namespace CatKeyboard.Visuals
             bool isDarkCoat = CatCatalog.IsDarkMood(variant);
             double breath = Math.Sin(_breathPhase) * (1.5 - _sleepBlend * 0.45);
 
-            double catLeftKeyX = KbX + KbPadX + (1.0 - _leftTargetNormX) * (KbW - KbPadX * 2.0);
-            double catLeftKeyY = KbY + KbPadY + (1.0 - _leftTargetNormY) * (KbH - KbPadY * 2.0) - 4.0;
+            double catLeftKeyX = KbX + KbPadX + (1.0 - _leftCurrNormX) * (KbW - KbPadX * 2.0);
+            double catLeftKeyY = KbY + KbPadY + (1.0 - _leftCurrNormY) * (KbH - KbPadY * 2.0) - 4.0;
 
-            double catRightKeyX = KbX + KbPadX + (1.0 - _rightTargetNormX) * (KbW - KbPadX * 2.0);
-            double catRightKeyY = KbY + KbPadY + (1.0 - _rightTargetNormY) * (KbH - KbPadY * 2.0);
+            double catRightKeyX = KbX + KbPadX + (1.0 - _rightCurrNormX) * (KbW - KbPadX * 2.0);
+            double catRightKeyY = KbY + KbPadY + (1.0 - _rightCurrNormY) * (KbH - KbPadY * 2.0);
 
             double rightHighFivePop = Math.Sin(_highFiveRightTimer * Math.PI) * 14.0;
             double rightRaisedX = 136.0 + _sleepBlend * 38.0 - _pawGreetRight * 8.0;
@@ -2074,8 +2913,9 @@ namespace CatKeyboard.Visuals
             }
             else
             {
+                double rightArc = Math.Sin(Clamp(_rightPawDown, 0.0, 1.0) * Math.PI) * (_rightHeavyTap ? 15.0 : 9.5);
                 double kbX = Lerp(rightRaisedX, catRightKeyX, _rightPawDown);
-                double kbY = Lerp(rightRaisedY, catRightKeyY, _rightPawDown);
+                double kbY = Lerp(rightRaisedY, catRightKeyY, _rightPawDown) - rightArc * (1.0 - _mouseModeBlend);
                 double kbRot = Lerp(-18.0 - _pawGreetRight * 14.0 + Math.Sin(_elapsed * 12.0) * _pawGreetRight * 6.0, 6.0, _rightPawDown);
 
                 double mouseWorldX = 68.0 - _mouseCurrX * 15.0;
@@ -2088,7 +2928,7 @@ namespace CatKeyboard.Visuals
                 bool showRightBeans = (_mouseModeBlend < 0.35 && _rightPawDown < 0.45) || _pawGreetRight > 0.35;
 
                 DrawSinglePaw(dc, rx, ry, rRot, p, isDarkCoat, showRightBeans && _sleepBlend < 0.55,
-                    Lerp(_rightPawDown, _mouseClickPress, _mouseModeBlend));
+                    Lerp(_rightPawDown + _rightImpact * 0.35, _mouseClickPress, _mouseModeBlend));
 
                 if (_rightSparkTimer > 0.0)
                 {
@@ -2107,10 +2947,11 @@ namespace CatKeyboard.Visuals
             double leftRaisedX = 266.0 - _sleepBlend * 43.0 + _pawGreetLeft * 8.0;
             double leftRaisedY = 208.0 + _sleepBlend * 11.0 + breath - _pawGreetLeft * 13.0 - leftHighFivePop;
 
+            double leftArc = Math.Sin(Clamp(_leftPawDown, 0.0, 1.0) * Math.PI) * (_leftHeavyTap ? 15.0 : 9.5);
             double lx = Lerp(leftRaisedX, catLeftKeyX, _leftPawDown);
-            double ly = Lerp(leftRaisedY, catLeftKeyY, _leftPawDown);
+            double ly = Lerp(leftRaisedY, catLeftKeyY, _leftPawDown) - leftArc;
             double lRot = Lerp(18.0 + _pawGreetLeft * 14.0 - Math.Sin(_elapsed * 12.0) * _pawGreetLeft * 6.0, -6.0, _leftPawDown);
-            DrawSinglePaw(dc, lx, ly, lRot, p, isDarkCoat, (_leftPawDown < 0.45 || _pawGreetLeft > 0.35) && _sleepBlend < 0.55, _leftPawDown);
+            DrawSinglePaw(dc, lx, ly, lRot, p, isDarkCoat, (_leftPawDown < 0.45 || _pawGreetLeft > 0.35) && _sleepBlend < 0.55, _leftPawDown + _leftImpact * 0.35);
 
             if (_leftSparkTimer > 0.0)
             {
@@ -2122,22 +2963,23 @@ namespace CatKeyboard.Visuals
 
         private void DrawSinglePaw(DrawingContext dc, double cx, double cy, double angle, ThemePalette p, bool isDarkCoat, bool showBeans, double press = 0)
         {
+            double squash = Clamp(press, 0.0, 1.35);
             dc.PushTransform(new RotateTransform(angle, cx, cy));
-            dc.PushTransform(new ScaleTransform(1 + 0.09 * press, 1 - 0.16 * press, cx, cy + 10));
+            dc.PushTransform(new ScaleTransform(1.0 + 0.09 * squash, 1.0 - 0.16 * squash, cx, cy + 10));
 
             LinearGradientBrush pawBrush = new LinearGradientBrush(p.PawTip, p.PawWrist, showBeans ? 90.0 : 270.0);
             Pen outline = CreatePen(p.Outline, 2.8);
 
             if (isDarkCoat)
             {
-                dc.DrawEllipse(null, CreatePen(p.FurRim, 4.4), new Point(cx, cy), 15.8, 13.2);
+                dc.DrawEllipse(null, CreatePen(p.FurRim, 4.4), new Point(cx, cy), 15.8, 13.4);
             }
 
-            dc.DrawEllipse(pawBrush, outline, new Point(cx, cy), 15.8, 13.2);
+            dc.DrawEllipse(pawBrush, outline, new Point(cx, cy), 15.8, 13.4);
 
             if (showBeans)
             {
-                Brush pad = new SolidColorBrush(p.PawPad);
+                Brush pad = GetFrozenBrush(p.PawPad);
                 dc.DrawEllipse(pad, null, new Point(cx, cy + 2.4), 5.6, 4.2);
                 dc.DrawEllipse(pad, null, new Point(cx - 6.2, cy - 3.2), 2.5, 2.9);
                 dc.DrawEllipse(pad, null, new Point(cx, cy - 5.4), 2.5, 3.0);
@@ -2145,9 +2987,11 @@ namespace CatKeyboard.Visuals
             }
             else
             {
+                dc.DrawEllipse(GetFrozenBrush(Color.FromArgb(72, p.FurLight.R, p.FurLight.G, p.FurLight.B)), null,
+                    new Point(cx - 3.0, cy - 4.0), 6.5, 3.6);
                 Pen dimple = CreatePen(isDarkCoat ? p.DeskOutline : p.Outline, 1.9);
-                dc.DrawLine(dimple, new Point(cx - 4.8, cy + 6.5), new Point(cx - 4.8, cy + 11.2));
-                dc.DrawLine(dimple, new Point(cx + 4.8, cy + 6.5), new Point(cx + 4.8, cy + 11.2));
+                dc.DrawLine(dimple, new Point(cx - 4.8, cy + 6.5), new Point(cx - 4.8, cy + 11.4));
+                dc.DrawLine(dimple, new Point(cx + 4.8, cy + 6.5), new Point(cx + 4.8, cy + 11.4));
             }
 
             dc.Pop();
@@ -2193,7 +3037,7 @@ namespace CatKeyboard.Visuals
         {
             Rect badge = new Rect(314.0, 128.0, 68.0, 22.0);
             dc.DrawRoundedRectangle(
-                new SolidColorBrush(p.BubblePrivacyBg),
+                GetFrozenBrush(p.BubblePrivacyBg),
                 CreatePen(p.BubblePrivacyBorder, 1.6),
                 badge, 11.0, 11.0);
 
@@ -2227,8 +3071,8 @@ namespace CatKeyboard.Visuals
 
             dc.PushOpacity(Clamp(alpha * 0.92, 0.0, 1.0));
             Rect r = new Rect(px, py, pw, ph);
-            dc.DrawRoundedRectangle(new SolidColorBrush(pillBg), CreatePen(pillBorder, 1.2), r, 10.0, 10.0);
-            dc.DrawEllipse(new SolidColorBrush(accentCol), null, new Point(px + 9.5, py + ph * 0.5), 3.0, 3.0);
+            dc.DrawRoundedRectangle(GetFrozenBrush(pillBg), CreatePen(pillBorder, 1.2), r, 10.0, 10.0);
+            dc.DrawEllipse(GetFrozenBrush(accentCol), null, new Point(px + 9.5, py + ph * 0.5), 3.0, 3.0);
             dc.DrawText(ft, new Point(px + 16.5, py + (ph - ft.Height) * 0.5 - 0.3));
             dc.Pop();
         }
@@ -2256,9 +3100,9 @@ namespace CatKeyboard.Visuals
             dc.PushTransform(new TranslateTransform(0.0, slideY));
 
             Rect barRect = new Rect(TbX, TbY, TbW, TbH);
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(46, 0, 0, 0)), null,
+            dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(46, 0, 0, 0)), null,
                 new Rect(TbX, TbY + 2.0, TbW, TbH), 13.0, 13.0);
-            dc.DrawRoundedRectangle(new SolidColorBrush(barBg), CreatePen(barBorder, 1.3), barRect, 13.0, 13.0);
+            dc.DrawRoundedRectangle(GetFrozenBrush(barBg), CreatePen(barBorder, 1.3), barRect, 13.0, 13.0);
 
             WidgetToolbarAction[] actions = new WidgetToolbarAction[]
             {
@@ -2282,7 +3126,7 @@ namespace CatKeyboard.Visuals
 
                 if (isHover)
                 {
-                    dc.DrawEllipse(new SolidColorBrush(hoverCircle), null, new Point(cx, cy), 10.5, 10.5);
+                    dc.DrawEllipse(GetFrozenBrush(hoverCircle), null, new Point(cx, cy), 10.5, 10.5);
                 }
 
                 Color strokeCol = isActive ? accent : iconNormal;
@@ -2318,7 +3162,7 @@ namespace CatKeyboard.Visuals
                 double th = 18.0;
                 double tx = Clamp(tipCenterX - tw * 0.5, 16.0, LogicalWidth - tw - 16.0);
                 double ty = TbY - th - 5.0;
-                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(228, 24, 23, 21)), null,
+                dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(228, 24, 23, 21)), null,
                     new Rect(tx, ty, tw, th), 9.0, 9.0);
                 dc.DrawText(ft, new Point(tx + 7.0, ty + (th - ft.Height) * 0.5 - 0.2));
             }
@@ -2330,7 +3174,7 @@ namespace CatKeyboard.Visuals
         private void DrawToolbarGlyph(DrawingContext dc, WidgetToolbarAction action, double cx, double cy, Color col, bool active)
         {
             Pen pen = CreatePen(col, 1.5);
-            Brush brush = new SolidColorBrush(col);
+            Brush brush = GetFrozenBrush(col);
 
             switch (action)
             {
@@ -2465,9 +3309,9 @@ namespace CatKeyboard.Visuals
                 Rect rect = new Rect(cx - bw / 2.0, cy - bh / 2.0, bw, bh);
 
                 Rect shadowRect = new Rect(rect.X + 1.5, rect.Y + 2.5, rect.Width, rect.Height);
-                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(42, 0, 0, 0)), null, shadowRect, 13.0, 13.0);
+                dc.DrawRoundedRectangle(GetFrozenBrush(Color.FromArgb(42, 0, 0, 0)), null, shadowRect, 13.0, 13.0);
 
-                dc.DrawRoundedRectangle(new SolidColorBrush(bg), CreatePen(border, 2.0), rect, 13.0, 13.0);
+                dc.DrawRoundedRectangle(GetFrozenBrush(bg), CreatePen(border, 2.0), rect, 13.0, 13.0);
 
                 if (i == items.Count - 1)
                 {
@@ -2479,7 +3323,7 @@ namespace CatKeyboard.Visuals
                         new LineSegment(new Point(tx + 5.0, rect.Bottom - 1.2), true)
                     }, false);
                     tail.Figures.Add(tf);
-                    dc.DrawGeometry(new SolidColorBrush(bg), CreatePen(border, 2.0), tail);
+                    dc.DrawGeometry(GetFrozenBrush(bg), CreatePen(border, 2.0), tail);
                     dc.DrawLine(CreatePen(bg, 2.4), new Point(tx - 3.6, rect.Bottom - 1.0), new Point(tx + 3.6, rect.Bottom - 1.0));
                 }
 
@@ -2551,7 +3395,7 @@ namespace CatKeyboard.Visuals
                     true)
             }, true);
             geo.Figures.Add(fig);
-            dc.DrawGeometry(new SolidColorBrush(color), CreatePen(Color.FromArgb(140, 255, 255, 255), 0.7), geo);
+            dc.DrawGeometry(GetFrozenBrush(color), CreatePen(Color.FromArgb(140, 255, 255, 255), 0.7), geo);
         }
 
         private void DrawMiniMouseIcon(DrawingContext dc, double cx, double cy, Color stroke)
@@ -2577,7 +3421,7 @@ namespace CatKeyboard.Visuals
                 new LineSegment(new Point(c.X - inner, c.Y - inner), true)
             }, true);
             star.Figures.Add(sf);
-            dc.DrawGeometry(new SolidColorBrush(color), null, star);
+            dc.DrawGeometry(GetFrozenBrush(color), null, star);
         }
 
         private static void DrawArcCurve(DrawingContext dc, Pen pen, double x1, double y1, double cx, double cy, double x2, double y2)
@@ -2591,12 +3435,45 @@ namespace CatKeyboard.Visuals
             dc.DrawGeometry(null, pen, geo);
         }
 
-        private static Pen CreatePen(Color color, double thickness)
+        private SolidColorBrush GetFrozenBrush(Color color)
         {
-            Pen pen = new Pen(new SolidColorBrush(color), thickness);
+            uint key = ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+            SolidColorBrush brush;
+            if (_brushCache.TryGetValue(key, out brush))
+            {
+                return brush;
+            }
+            if (_brushCache.Count >= 512)
+            {
+                _brushCache.Clear();
+            }
+            brush = new SolidColorBrush(color);
+            brush.Freeze();
+            _brushCache[key] = brush;
+            return brush;
+        }
+
+        private Pen CreatePen(Color color, double thickness)
+        {
+            int tenths = (int)Math.Round(thickness * 10.0);
+            if (tenths < 1) tenths = 1;
+            uint argb = ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+            ulong key = ((ulong)argb << 32) | (uint)tenths;
+            Pen pen;
+            if (_penCache.TryGetValue(key, out pen))
+            {
+                return pen;
+            }
+            if (_penCache.Count >= 512)
+            {
+                _penCache.Clear();
+            }
+            pen = new Pen(GetFrozenBrush(color), thickness);
             pen.StartLineCap = PenLineCap.Round;
             pen.EndLineCap = PenLineCap.Round;
             pen.LineJoin = PenLineJoin.Round;
+            pen.Freeze();
+            _penCache[key] = pen;
             return pen;
         }
 
@@ -2604,19 +3481,41 @@ namespace CatKeyboard.Visuals
         {
             double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
             if (pixelsPerDip <= 0.0) pixelsPerDip = 1.0;
+            return CreateFormattedTextWithDpi(text, typeface, fontSize, color, pixelsPerDip);
+        }
+
+        private FormattedText CreateFormattedTextWithDpi(string text, Typeface typeface, double fontSize, Color color, double pixelsPerDip)
+        {
             return new FormattedText(
                 text,
                 CultureInfo.CurrentUICulture,
                 FlowDirection.LeftToRight,
                 typeface,
                 fontSize,
-                new SolidColorBrush(color),
+                GetFrozenBrush(color),
                 pixelsPerDip);
         }
 
         private static double Lerp(double a, double b, double t)
         {
             return a + (b - a) * t;
+        }
+
+        private static double Damp(double current, double target, double lambda, double dt)
+        {
+            return Lerp(current, target, 1.0 - Math.Exp(-lambda * dt));
+        }
+
+        private static void StepSpring(ref double value, ref double velocity, double target, double stiffness, double damping, double dt)
+        {
+            int steps = (dt > 0.022) ? 2 : 1;
+            double subDt = dt / steps;
+            for (int i = 0; i < steps; i++)
+            {
+                double accel = stiffness * (target - value) - damping * velocity;
+                velocity += accel * subDt;
+                value += velocity * subDt;
+            }
         }
 
         private static double Clamp(double v, double min, double max)
