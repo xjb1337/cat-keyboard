@@ -269,7 +269,9 @@ private func verifyEdgeDocking() {
 private func verifyAnimationsAndPortraits() {
     let canvas = makeCanvas()
     canvas.onKeyDown(keyCode: kVK_Return)
-    for _ in 0..<8 { canvas.update(dt: 0.05) }
+    canvas.update(dt: 0.05)
+    canvas.onKeyUp(keyCode: kVK_Return)
+    for _ in 0..<7 { canvas.update(dt: 0.05) }
     _ = pixels(of: canvas)
 
     // Advance 21.0s into drowsy + yawn phase (not yet asleep)
