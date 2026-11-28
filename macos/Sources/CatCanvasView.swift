@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Carbon.HIToolbox
 
 enum WidgetToolbarAction: Int {
     case none = 0
@@ -2040,9 +2041,10 @@ final class CatCanvasView: NSView {
 
     private func drawLinearGradient(ctx: CGContext, from start: NSPoint, to end: NSPoint, colors: [NSColor]) {
         guard colors.count >= 2 else { return }
-        let cgColors = colors.map { ($0.usingColorSpace(.srgb) ?? $0).cgColor } as CFArray
+        let cgColors = colors.map { ($0.usingColorSpace(.sRGB) ?? $0).cgColor } as CFArray
         let locs: [CGFloat] = (0..<colors.count).map { CGFloat($0) / CGFloat(colors.count - 1) }
-        guard let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: locs) else { return }
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let grad = CGGradient(colorsSpace: cs, colors: cgColors, locations: locs) else { return }
         ctx.drawLinearGradient(grad, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     }
 
@@ -2051,9 +2053,10 @@ final class CatCanvasView: NSView {
     }
 
     private func drawRadialStops(ctx: CGContext, center: NSPoint, rx: CGFloat, ry: CGFloat, stops: [(CGFloat, NSColor)]) {
-        let cgColors = stops.map { ($0.1.usingColorSpace(.srgb) ?? $0.1).cgColor } as CFArray
+        let cgColors = stops.map { ($0.1.usingColorSpace(.sRGB) ?? $0.1).cgColor } as CFArray
         let locs = stops.map { $0.0 }
-        guard let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: locs) else { return }
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let grad = CGGradient(colorsSpace: cs, colors: cgColors, locations: locs) else { return }
         ctx.saveGState()
         ctx.translateBy(x: center.x, y: center.y)
         ctx.scaleBy(x: 1.0, y: ry / max(0.01, rx))
